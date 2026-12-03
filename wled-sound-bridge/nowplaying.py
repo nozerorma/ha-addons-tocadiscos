@@ -20,16 +20,26 @@ CINEMETA = "https://v3-cinemeta.strem.io"
 ADB_CMD = "dumpsys media_session | grep -E 'package=|state=PlaybackState|metadata:'"
 EPISODE = re.compile(r"^(?P<name>.+?),\s*S\d+E\d+(?:\s*-.*)?$")
 
-# Paletas de reserva por genero: (oscuro, medio, claro). Orden = prioridad.
+# Paletas por genero: (oscuro, medio, claro). Orden = prioridad cuando hay varios generos.
 GENRE_COLORS = (
     ("Horror", ((70, 8, 10), (150, 20, 25), (230, 70, 50))),
     ("Sci-Fi", ((10, 30, 90), (20, 110, 200), (120, 220, 255))),
     ("Fantasy", ((60, 30, 10), (190, 110, 30), (240, 200, 110))),
+    ("Thriller", ((12, 28, 60), (40, 90, 150), (150, 190, 230))),
+    ("Mystery", ((30, 20, 70), (80, 60, 160), (170, 150, 230))),
+    ("Crime", ((50, 30, 10), (150, 90, 30), (230, 170, 90))),
+    ("War", ((40, 45, 20), (110, 120, 50), (200, 200, 120))),
+    ("Western", ((90, 40, 10), (190, 110, 40), (250, 200, 120))),
     ("Action", ((90, 20, 10), (220, 80, 20), (255, 190, 60))),
+    ("Adventure", ((10, 60, 50), (30, 150, 110), (200, 230, 140))),
     ("Animation", ((60, 40, 140), (230, 90, 160), (250, 220, 80))),
     ("Comedy", ((180, 90, 10), (240, 170, 30), (255, 230, 120))),
     ("Romance", ((100, 20, 60), (210, 70, 110), (255, 170, 170))),
+    ("Family", ((40, 80, 160), (240, 160, 60), (255, 230, 150))),
+    ("Music", ((70, 10, 90), (200, 40, 150), (255, 150, 60))),
+    ("History", ((60, 40, 20), (150, 110, 60), (230, 200, 150))),
     ("Documentary", ((10, 60, 70), (40, 130, 130), (180, 220, 200))),
+    ("Drama", ((50, 40, 70), (120, 100, 150), (220, 200, 210))),
 )
 DEFAULT_COLORS = ((20, 70, 100), (60, 140, 190), (120, 190, 220))   # el cian de siempre
 
@@ -110,11 +120,37 @@ def palette_from_image(data, lift=0.35):
     return out
 
 
-def genre_palette(genres):
+def match_genre(genres):
+    """Paleta del genero de mayor prioridad presente, o None."""
     for g, colors in GENRE_COLORS:
         if g in (genres or []):
             return list(colors)
-    return list(DEFAULT_COLORS)
+    return None
+
+
+def genre_palette(genres):
+    return match_genre(genres) or list(DEFAULT_COLORS)
+
+
+def blend(a, b, w):
+    """Mezcla dos paletas color a color: w de `a` y 1-w de `b`."""
+    return [tuple(round(x * w + y * (1 - w)) for x, y in zip(ca, cb)) for ca, cb in zip(a, b)]
+
+
+def ensure_visible(palette, vmin=0.35):
+    """Sube el brillo (V) de los colores casi negros: con el brillo general de la tira serian invisibles."""
+    out = []
+    for c in palette:
+        h, s, v = colorsys.rgb_to_hsv(*(x / 255 for x in c))
+        out.append(tuple(round(x * 255) for x in colorsys.hsv_to_rgb(h, s, max(v, vmin))))
+    return out
+
+
+def final_palette(entry, genre_weight):
+    """Genero y poster mezclados (`genre_weight` pesa el genero); lo que exista si falta uno."""
+    g, poster = match_genre(entry.get("genres")), entry.get("poster")
+    pal = blend(g, poster, genre_weight) if g and poster else g or poster or list(DEFAULT_COLORS)
+    return ensure_visible(pal)
 
 
 def hexs(palette): return ["#%02x%02x%02x" % tuple(c) for c in palette]
@@ -149,18 +185,26 @@ def http_fetch(url):
 
 
 class NowPlaying(threading.Thread):
-    """Consulta periodicamente (solo si `active`) y deja titulo, estado y paleta."""
+    """Consulta la sesion multimedia (solo si esta activo) y deja titulo, estado y paleta."""
 
     def __init__(self, entity, package="com.stremio.one", interval=15.0, cache_path=None,
-                 ha=None, fetch=http_fetch, publish="sensor.tele_now_playing", log=print):
+                 ha=None, fetch=http_fetch, publish="sensor.tele_now_playing",
+                 genre_weight=0.7, on_not_playing=None, log=print):
         super().__init__(daemon=True)
         self.entity, self.package, self.interval = entity, package, interval
         self.ha, self.fetch, self.publish_entity, self.log = ha or HAClient(), fetch, publish, log
-        self.active = threading.Event()
-        self.state, self.title, self.palette, self.genres = "none", "", list(DEFAULT_COLORS), []
-        self.cache_path = cache_path
+        self.genre_weight, self.on_not_playing = genre_weight, on_not_playing
+        self.active, self.wake = threading.Event(), threading.Event()
+        self.state, self.title, self.genres = "none", "", []
+        self.palette = list(DEFAULT_COLORS)
+        self.cache_path, self.cache = cache_path, {}
         self.cache = self._load()
-        self._published = None
+        self._published = self._last_state = None
+
+    def set_active(self, on):
+        """Activa (consulta enseguida) o desactiva; al desactivar el hilo publica 'none'."""
+        (self.active.set if on else self.active.clear)()
+        self.wake.set()
 
     def _load(self):
         try:
@@ -176,19 +220,18 @@ class NowPlaying(threading.Thread):
                 pass
 
     def resolve(self, title, is_episode):
-        """Paleta + generos de un titulo (con cache)."""
+        """{'poster': paleta|None, 'genres': [...]} de un titulo (con cache)."""
         key = _norm(title)
-        if key in self.cache:
+        if key in self.cache and "poster" in self.cache[key]:
             return self.cache[key]
-        entry = {"palette": list(DEFAULT_COLORS), "genres": [], "source": "default"}
+        entry = {"poster": None, "genres": []}
         try:
             found = lookup(title, is_episode, self.fetch)
             if found:
                 kind, meta = found
                 entry["genres"] = genres_of(kind, meta.get("imdb_id") or meta.get("id"), self.fetch)
-                entry["palette"], entry["source"] = genre_palette(entry["genres"]), "genre"
                 if meta.get("poster"):
-                    entry["palette"], entry["source"] = palette_from_image(self.fetch(meta["poster"])), "poster"
+                    entry["poster"] = palette_from_image(self.fetch(meta["poster"]))
         except Exception as e:                                    # red o formato: se queda lo que haya
             self.log(f"palette: fallo buscando '{title}': {type(e).__name__}: {e}")
         self.cache[key] = entry
@@ -207,10 +250,20 @@ class NowPlaying(threading.Thread):
             title, is_ep = clean_title(session["raw"])
             if title != self.title:
                 entry = self.resolve(title, is_ep)
-                self.palette = [tuple(c) for c in entry["palette"]]
-                self.log(f"reproduciendo: '{title}' ({entry['source']}) paleta {hexs(self.palette)}")
                 self.genres = entry["genres"]
+                self.palette = [tuple(c) for c in final_palette(entry, self.genre_weight)]
+                self.log(f"reproduciendo: '{title}' generos {self.genres} paleta {hexs(self.palette)}")
             self.title, self.state = title, "paused" if session["state"] == "paused" else "playing"
+        self._after_state()
+
+    def _after_state(self):
+        """Antes de publicar un estado nuevo distinto de 'playing' se avisa (sacar WLED del modo en vivo)."""
+        if self.state != self._last_state and self.state != "playing" and self.on_not_playing:
+            try:
+                self.on_not_playing()
+            except Exception as e:
+                self.log(f"now-playing: on_not_playing fallo ({type(e).__name__})")
+        self._last_state = self.state
         self._publish()
 
     def _publish(self):
@@ -220,13 +273,17 @@ class NowPlaying(threading.Thread):
         try:
             self.ha.set_state(self.publish_entity, self.state, {
                 "friendly_name": "Tele reproduciendo", "title": self.title,
-                "palette": hexs(self.palette), "genres": getattr(self, "genres", [])})
+                "palette": hexs(self.palette), "genres": self.genres})
             self._published = snap
         except Exception as e:
             self.log(f"now-playing: no pude publicar ({type(e).__name__})")
 
     def run(self):
         while True:
+            self.wake.wait(self.interval)
+            self.wake.clear()
             if self.active.is_set():
                 self.poll()
-            time.sleep(self.interval)
+            elif self.state != "none":                           # se cerro la compuerta: nada en curso
+                self.state, self.title = "none", ""
+                self._after_state()

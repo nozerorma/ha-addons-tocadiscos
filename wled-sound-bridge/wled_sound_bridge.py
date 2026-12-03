@@ -69,16 +69,18 @@ PMAX = max(POS.values())
 class Level:
     """Volumen normalizado y suavizado (ataque/caida en segundos)."""
 
-    def __init__(self, attack=0.25, decay=1.2, squelch=6.0, floor_peak=100.0, curve=1.5):
+    def __init__(self, attack=0.25, decay=1.2, squelch=6.0, floor_peak=100.0, curve=0.5,
+                 peak_decay=10.0, boost=1.3):
         self.attack, self.decay, self.curve = attack, decay, curve
         self.squelch, self.floor_peak = squelch, floor_peak
+        self.peak_decay, self.boost = peak_decay, boost
         self.peak, self.value = floor_peak, 0.0
 
     def update(self, smooth, dt):
-        # Referencia que sigue al maximo y cae despacio (auto-ganancia, 30 s)
-        self.peak = max(smooth, self.peak * math.exp(-dt / 30.0), self.floor_peak)
-        # Exponente >1: aplana los sonidos moderados; solo los golpes llenan la barra
-        target = 0.0 if smooth < self.squelch else min(1.0, smooth / self.peak) ** self.curve
+        # Referencia que sigue al maximo y cae en `peak_decay` s (auto-ganancia)
+        self.peak = max(smooth, self.peak * math.exp(-dt / self.peak_decay), self.floor_peak)
+        # Exponente <1 sube los sonidos bajos (dialogo); `boost` amplia el recorrido util
+        target = 0.0 if smooth < self.squelch else min(1.0, min(1.0, smooth / self.peak) ** self.curve * self.boost)
         tau = self.attack if target > self.value else self.decay
         self.value += (target - self.value) * (1 - math.exp(-dt / tau))
         return self.value
@@ -121,6 +123,16 @@ def open_sync_socket():
     return s
 
 
+def wled_live_off(host):
+    """Saca a WLED del modo en vivo (DDP) para que acepte de nuevo cambios de preset."""
+    try:
+        req = urllib.request.Request(f"http://{host}/json/state", data=b'{"live":false}', method="POST",
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=3).read()
+    except Exception:
+        pass
+
+
 class Gate:
     """Deja enviar solo si una entidad de HA tiene el estado pedido ('entidad=estado').
     Sin spec, siempre abierta. Si HA no responde, cerrada (no se pisa la tira)."""
@@ -153,13 +165,15 @@ class Gate:
 def run(args):
     rx = open_sync_socket()
     tx = None if args.mode == "monitor" or args.dry_run else socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    lvl = Level(args.attack, args.decay, floor_peak=args.min_peak, curve=args.curve)
+    lvl = Level(args.attack, args.decay, floor_peak=args.min_peak, curve=args.curve,
+                peak_decay=args.peak_decay, boost=args.boost)
     gate, was_open = Gate(args.gate), None
     np = None                               # titulo -> paleta (opcional)
     if args.now_playing:
         from nowplaying import NowPlaying
         np = NowPlaying(args.now_playing, args.np_package, args.np_interval, args.cache,
-                        log=lambda m: print(m, flush=True))
+                        genre_weight=args.genre_weight, log=lambda m: print(m, flush=True),
+                        on_not_playing=None if args.dry_run else (lambda: wled_live_off(args.host)))
         np.start()
     t0 = last = time.monotonic()
     next_frame, next_print, seq, n, bad, last_pkt = t0, t0 + 1.0, 0, 0, 0, t0
@@ -189,8 +203,11 @@ def run(args):
             print(f"compuerta {'abierta: enviando DDP' if is_open else 'cerrada: WLED usa su preset'}", flush=True)
             was_open = is_open
             if np:                          # solo consulta la tele mientras se esta viendo algo
-                np.active.set() if is_open else np.active.clear()
-        if args.mode == "render" and is_open and not silent:
+                np.set_active(is_open)
+            if not is_open and tx:
+                wled_live_off(args.host)
+        playing = np is None or np.state == "playing"   # en pausa o menu: WLED vuelve a su modo general
+        if args.mode == "render" and is_open and playing and not silent:
             frame = render(value, args.softness, args.floor, np.palette if np else COLORS)
             seq += 1
             if tx:
@@ -213,7 +230,10 @@ def main(argv=None):
     ap.add_argument("--softness", type=float, default=3.0, help="LEDs de borde suave")
     ap.add_argument("--floor", type=float, default=0.06, help="brillo base 0-1")
     ap.add_argument("--min-peak", type=float, default=100.0, help="volumen que llena la barra como minimo")
-    ap.add_argument("--curve", type=float, default=1.5, help="exponente de la curva (>1 aplana lo moderado)")
+    ap.add_argument("--curve", type=float, default=0.5, help="exponente de la curva (<1 sube lo bajo, >1 lo aplana)")
+    ap.add_argument("--boost", type=float, default=1.3, help="multiplicador del nivel (recorrido de la barra)")
+    ap.add_argument("--peak-decay", type=float, default=10.0, help="segundos que tarda en olvidar el maximo")
+    ap.add_argument("--genre-weight", type=float, default=0.7, help="peso del genero frente al poster, 0-1")
     ap.add_argument("--gate", default="", help="'entidad=estado' de HA; solo envia si coincide")
     ap.add_argument("--now-playing", default="", help="media_player ADB de HA para leer titulo/estado ('' = apagado)")
     ap.add_argument("--np-package", default="com.stremio.one", help="app cuya sesion multimedia se lee")

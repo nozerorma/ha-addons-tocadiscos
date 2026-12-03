@@ -178,12 +178,53 @@ class NowPlayingTest(unittest.TestCase):
         n.poll()
         self.assertEqual((n.state, n.title), ("playing", "The Lord of the Rings: The Rings of Power"))
         self.assertEqual(n.genres, ["Fantasy"])
-        self.assertTrue(all(c[1] > c[0] for c in n.palette[1:]))       # poster verde -> paleta verdosa
+        poster = np_mod.final_palette({'poster': [(0, 200, 0)] * 3, 'genres': []}, 0.7)
+        self.assertEqual(poster, [(0, 200, 0)] * 3)                     # sin genero: solo poster
+        self.assertEqual(n.palette, np_mod.ensure_visible(np_mod.blend(np_mod.match_genre(['Fantasy']), n.cache['thelordoftheringstheringsofpower']['poster'], 0.7)))
         self.assertEqual(FakeHA.published[-1][1], "playing")
         n.poll()                                                        # sin cambios: no republica
         self.assertEqual(len(FakeHA.published), 1)
         n.fetch = lambda u: (_ for _ in ()).throw(AssertionError("deberia usar cache"))
         n.title = ""; n.poll()                                          # titulo ya en cache: sin red
+
+    def test_blend_and_genre_weight(self):
+        g, p = [(100, 0, 0)] * 3, [(0, 100, 0)] * 3
+        self.assertEqual(np_mod.blend(g, p, 1.0), g)
+        self.assertEqual(np_mod.blend(g, p, 0.0), p)
+        self.assertEqual(np_mod.blend(g, p, 0.7)[0], (70, 30, 0))
+        horror = np_mod.match_genre(["Horror"])
+        heavy = np_mod.final_palette({"genres": ["Horror"], "poster": [(0, 90, 120)] * 3}, 0.9)
+        light = np_mod.final_palette({"genres": ["Horror"], "poster": [(0, 90, 120)] * 3}, 0.2)
+        dist = lambda a, b: sum(abs(x - y) for ca, cb in zip(a, b) for x, y in zip(ca, cb))
+        self.assertLess(dist(heavy, horror), dist(light, horror))        # mas peso -> mas cerca del genero
+        self.assertEqual(np_mod.final_palette({"genres": [], "poster": None}, 0.7), list(np_mod.DEFAULT_COLORS))
+
+    def test_dark_colours_are_lifted(self):
+        pal = np_mod.final_palette({"genres": ["Horror"], "poster": None}, 0.7)   # el oscuro del genero es (70, 8, 10)
+        self.assertTrue(all(max(c) >= 0.35 * 255 - 1 for c in pal))
+        self.assertEqual(np_mod.ensure_visible([(200, 100, 50)]), [(200, 100, 50)])   # los claros no cambian
+
+    def test_not_playing_callback_fires_once_on_change(self):
+        calls, states = [], iter([SESSION, SESSION.replace("PLAYING(3)", "PAUSED(2)"),
+                                  SESSION.replace("PLAYING(3)", "PAUSED(2)"), SESSION])
+
+        class FakeHA:
+            def adb(self, entity): return next(states)
+            def set_state(self, e, s, a): pass
+
+        n = np_mod.NowPlaying("e", ha=FakeHA(), fetch=lambda u: b'{"metas": []}', on_not_playing=lambda: calls.append(1),
+                              log=lambda m: None)
+        for expected in ("playing", "paused", "paused", "playing"):
+            n.poll()
+            self.assertEqual(n.state, expected)
+        self.assertEqual(len(calls), 1)                                  # solo al pasar a pausa
+
+    def test_level_reaches_further_with_new_defaults(self):
+        old, new = w.Level(curve=1.5, boost=1.0, peak_decay=30.0), w.Level()
+        for _ in range(300):
+            a, b = old.update(40.0, 0.03), new.update(40.0, 0.03)       # dialogo medio-bajo
+        self.assertGreater(b, a + 0.2)
+        self.assertLessEqual(max(new.update(255.0, 0.03) for _ in range(100)), 1.0)
 
 
 if __name__ == "__main__":
