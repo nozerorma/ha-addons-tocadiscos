@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Puente de audio WLED -> barra simetrica perimetral (DDP).
+
+Lee los paquetes "audio sync v2" que emite el ESP32 con micro (UDP 11988,
+multicast 239.0.0.1), los suaviza y dibuja una barra de volumen que crece desde
+el centro inferior de la tele hacia arriba por los dos lados. Envia los pixeles
+a WLED por DDP (UDP 4048). Solo stdlib, sin dependencias.
+
+Modos:
+  monitor  escucha y resume los paquetes (no envia nada)
+  render   ademas calcula la barra y la envia a WLED (WLED vuelve solo a su
+           preset ~2.5 s despues de dejar de recibir DDP)
+
+Geometria (indices fisicos, la tira es continua, empieza abajo a la derecha):
+  Right 0-13 sube | 14 apagado | Top 15-43 dcha->izda | 44 apagado
+  Left 45-58 baja | 59 apagado | Bottom1 60-88 izda->dcha | 89 apagado
+  Bottom2 90-119 dcha->izda (segunda fila, sobre Bottom1)
+"""
+import argparse
+import json
+import math
+import os
+import select
+import socket
+import struct
+import sys
+import time
+import urllib.request
+
+SYNC_PORT, SYNC_GROUP, DDP_PORT = 11988, "239.0.0.1", 4048
+N_LEDS = 120
+# v2: header, pad, sampleRaw, sampleSmth, samplePeak, frameCounter, fft[16],
+# zeroCrossings, magnitude, majorPeak  (44 bytes)
+PKT = struct.Struct("<6s2sffBB16BHff")
+
+
+def decode(data):
+    """Devuelve dict con los campos utiles, o None si no es un paquete v2."""
+    if len(data) != PKT.size:
+        return None
+    f = PKT.unpack(data)
+    if f[0] != b"00002\x00":
+        return None
+    return {"raw": f[2], "smooth": f[3], "peak": bool(f[4]), "fft": f[6:22],
+            "magnitude": f[23], "major_hz": f[24]}
+
+
+def build_positions():
+    """Posicion p de cada LED fisico: distancia al centro inferior a lo largo de
+    un brazo (0 = centro de abajo, PMAX = centro de arriba). Ambos brazos son
+    simetricos, asi un mismo p enciende izquierda y derecha a la vez."""
+    pos = {}
+    for k in range(29):                      # Bottom1 60-88
+        pos[60 + k] = abs(k - 14)
+    for k in range(30):                      # Bottom2 90-119 (misma columna)
+        pos[90 + k] = abs(14.5 - k) - 0.5
+    for j in range(14):
+        pos[j] = 15 + j                      # Right 0-13, sube
+        pos[45 + j] = 15 + (13 - j)          # Left 45-58, baja: p crece hacia arriba
+    for k in range(29):                      # Top 15-43, centro k=14
+        pos[15 + k] = 44 - abs(k - 14)
+    return pos
+
+
+POS = build_positions()
+PMAX = max(POS.values())
+
+
+class Level:
+    """Volumen normalizado y suavizado (ataque/caida en segundos)."""
+
+    def __init__(self, attack=0.25, decay=1.2, squelch=6.0, floor_peak=100.0, curve=1.5):
+        self.attack, self.decay, self.curve = attack, decay, curve
+        self.squelch, self.floor_peak = squelch, floor_peak
+        self.peak, self.value = floor_peak, 0.0
+
+    def update(self, smooth, dt):
+        # Referencia que sigue al maximo y cae despacio (auto-ganancia, 30 s)
+        self.peak = max(smooth, self.peak * math.exp(-dt / 30.0), self.floor_peak)
+        # Exponente >1: aplana los sonidos moderados; solo los golpes llenan la barra
+        target = 0.0 if smooth < self.squelch else min(1.0, smooth / self.peak) ** self.curve
+        tau = self.attack if target > self.value else self.decay
+        self.value += (target - self.value) * (1 - math.exp(-dt / tau))
+        return self.value
+
+
+COLORS = ((20, 70, 100), (60, 140, 190), (120, 190, 220))  # degradado suave
+
+
+def color_at(t):
+    """Interpola el degradado en t in [0,1]."""
+    t = min(max(t, 0.0), 1.0) * (len(COLORS) - 1)
+    i = min(int(t), len(COLORS) - 2)
+    f = t - i
+    return tuple(COLORS[i][c] + (COLORS[i + 1][c] - COLORS[i][c]) * f for c in range(3))
+
+
+def render(level, softness=3.0, floor=0.06):
+    """Frame RGB (bytes) de N_LEDS pixeles; los LEDs sin posicion quedan negros."""
+    lit = level * (PMAX + 1)
+    out = bytearray(N_LEDS * 3)
+    for led, p in POS.items():
+        a = min(max((lit - p) / softness, 0.0), 1.0)
+        a = max(a, floor)                    # base tenue para que no se apague
+        r, g, b = color_at(p / PMAX)
+        out[led * 3:led * 3 + 3] = bytes((int(r * a), int(g * a), int(b * a)))
+    return bytes(out)
+
+
+def ddp_packet(data, seq):
+    """Cabecera DDP: flags 0x41 (v1 + push), seq, tipo 1, destino 1, offset 0."""
+    return struct.pack("!BBBBLH", 0x41, seq & 0x0F or 1, 1, 1, 0, len(data)) + data
+
+
+def open_sync_socket():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("", SYNC_PORT))
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                 socket.inet_aton(SYNC_GROUP) + socket.inet_aton("0.0.0.0"))
+    return s
+
+
+class Gate:
+    """Deja enviar solo si una entidad de HA tiene el estado pedido ('entidad=estado').
+    Sin spec, siempre abierta. Si HA no responde, cerrada (no se pisa la tira)."""
+
+    def __init__(self, spec, fetch=None, every=2.0):
+        self.entity, _, self.state = spec.partition("=") if spec else ("", "", "")
+        self.fetch, self.every = fetch or self._ha_state, every
+        self._t, self._open = -1e9, False
+
+    @staticmethod
+    def _ha_state(entity):
+        req = urllib.request.Request(
+            f"http://supervisor/core/api/states/{entity}",
+            headers={"Authorization": "Bearer " + os.environ.get("SUPERVISOR_TOKEN", "")})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return json.load(r)["state"]
+
+    def open(self, now):
+        if not self.entity:
+            return True
+        if now - self._t >= self.every:
+            self._t = now
+            try:
+                self._open = self.fetch(self.entity) == self.state
+            except Exception:
+                self._open = False
+        return self._open
+
+
+def run(args):
+    rx = open_sync_socket()
+    tx = None if args.mode == "monitor" or args.dry_run else socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    lvl = Level(args.attack, args.decay, floor_peak=args.min_peak, curve=args.curve)
+    gate, was_open = Gate(args.gate), None
+    t0 = last = time.monotonic()
+    next_frame, next_print, seq, n, bad, last_pkt = t0, t0 + 1.0, 0, 0, 0, t0
+    smooth = 0.0                            # ultimo volumen suavizado recibido
+    while args.duration is None or time.monotonic() - t0 < args.duration:
+        ready, _, _ = select.select([rx], [], [], max(0.0, next_frame - time.monotonic()))
+        if ready:
+            data, addr = rx.recvfrom(256)
+            if args.source and addr[0] != args.source:
+                continue
+            pkt = decode(data)
+            if pkt is None:
+                bad += 1
+                continue
+            n += 1
+            last_pkt = time.monotonic()
+            smooth = pkt["smooth"]
+        now = time.monotonic()
+        if now < next_frame:
+            continue
+        next_frame += 1.0 / args.fps
+        dt, last = now - last, now
+        silent = now - last_pkt > 2.0       # el ESP32 dejo de emitir
+        value = lvl.update(0.0 if silent else smooth, dt)
+        is_open = gate.open(now)
+        if is_open != was_open:             # avisa solo cuando cambia
+            print(f"compuerta {'abierta: enviando DDP' if is_open else 'cerrada: WLED usa su preset'}", flush=True)
+            was_open = is_open
+        if args.mode == "render" and is_open and not silent:
+            frame = render(value, args.softness, args.floor)
+            seq += 1
+            if tx:
+                tx.sendto(ddp_packet(frame, seq), (args.host, DDP_PORT))
+        if now >= next_print:               # resumen cada segundo
+            next_print += 1.0
+            print(f"t={now - t0:5.1f}s paquetes={n} malos={bad} smooth={smooth:6.1f} "
+                  f"nivel={value:4.2f}{' (sin paquetes)' if silent else ''}", flush=True)
+    return n, bad
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=("monitor", "render"))
+    ap.add_argument("--host", default="192.168.1.128", help="WLED destino (DDP)")
+    ap.add_argument("--source", default="192.168.1.128", help="IP del ESP32 emisor ('' = cualquiera)")
+    ap.add_argument("--fps", type=float, default=30.0)
+    ap.add_argument("--attack", type=float, default=0.25, help="segundos de subida")
+    ap.add_argument("--decay", type=float, default=1.2, help="segundos de bajada")
+    ap.add_argument("--softness", type=float, default=3.0, help="LEDs de borde suave")
+    ap.add_argument("--floor", type=float, default=0.06, help="brillo base 0-1")
+    ap.add_argument("--min-peak", type=float, default=100.0, help="volumen que llena la barra como minimo")
+    ap.add_argument("--curve", type=float, default=1.5, help="exponente de la curva (>1 aplana lo moderado)")
+    ap.add_argument("--gate", default="", help="'entidad=estado' de HA; solo envia si coincide")
+    ap.add_argument("--duration", type=float, default=None, help="segundos (por defecto, sin fin)")
+    ap.add_argument("--dry-run", action="store_true", help="calcula pero no envia DDP")
+    args = ap.parse_args(argv)
+    try:
+        run(args)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

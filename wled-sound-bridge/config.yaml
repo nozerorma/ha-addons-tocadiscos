@@ -1,0 +1,34 @@
+# Local Home Assistant add-on: turns the sound-sync packets of the WLED ESP32 mic into a
+# symmetric perimeter bar on the TV strip (DDP). Only sends while the gate entity matches.
+name: WLED sound bridge (tele)
+version: "0.1.0"
+slug: wled_sound_bridge
+description: Symmetric audio bar for the TV WLED strip, driven by the ESP32 mic packets.
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+host_network: true      # multicast 239.0.0.1:11988 from the ESP32 and DDP out to WLED
+homeassistant_api: true # lets the gate read an entity state through the Supervisor proxy
+options:
+  host: 192.168.1.128
+  source: 192.168.1.128
+  gate: "select.wled_preajuste_2=Tele Gravcenter"
+  attack: 0.25
+  decay: 1.2
+  softness: 3.0
+  floor: 0.06
+  min_peak: 100.0
+  curve: 1.5
+schema:
+  host: str
+  source: str
+  gate: str
+  attack: float(0.05,5)
+  decay: float(0.1,10)
+  softness: float(0.5,10)
+  floor: float(0,0.5)
+  min_peak: float(10,255)
+  curve: float(0.5,3)
