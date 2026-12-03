@@ -87,22 +87,22 @@ class Level:
 COLORS = ((20, 70, 100), (60, 140, 190), (120, 190, 220))  # degradado suave
 
 
-def color_at(t):
-    """Interpola el degradado en t in [0,1]."""
-    t = min(max(t, 0.0), 1.0) * (len(COLORS) - 1)
-    i = min(int(t), len(COLORS) - 2)
+def color_at(t, palette=COLORS):
+    """Interpola el degradado `palette` en t in [0,1]."""
+    t = min(max(t, 0.0), 1.0) * (len(palette) - 1)
+    i = min(int(t), len(palette) - 2)
     f = t - i
-    return tuple(COLORS[i][c] + (COLORS[i + 1][c] - COLORS[i][c]) * f for c in range(3))
+    return tuple(palette[i][c] + (palette[i + 1][c] - palette[i][c]) * f for c in range(3))
 
 
-def render(level, softness=3.0, floor=0.06):
+def render(level, softness=3.0, floor=0.06, palette=COLORS):
     """Frame RGB (bytes) de N_LEDS pixeles; los LEDs sin posicion quedan negros."""
     lit = level * (PMAX + 1)
     out = bytearray(N_LEDS * 3)
     for led, p in POS.items():
         a = min(max((lit - p) / softness, 0.0), 1.0)
         a = max(a, floor)                    # base tenue para que no se apague
-        r, g, b = color_at(p / PMAX)
+        r, g, b = color_at(p / PMAX, palette)
         out[led * 3:led * 3 + 3] = bytes((int(r * a), int(g * a), int(b * a)))
     return bytes(out)
 
@@ -132,9 +132,9 @@ class Gate:
 
     @staticmethod
     def _ha_state(entity):
-        req = urllib.request.Request(
-            f"http://supervisor/core/api/states/{entity}",
-            headers={"Authorization": "Bearer " + os.environ.get("SUPERVISOR_TOKEN", "")})
+        base = os.environ.get("HA_API_BASE", "http://supervisor/core/api")   # HA_* solo para pruebas locales
+        token = os.environ.get("SUPERVISOR_TOKEN") or os.environ.get("HA_TOKEN", "")
+        req = urllib.request.Request(f"{base}/states/{entity}", headers={"Authorization": "Bearer " + token})
         with urllib.request.urlopen(req, timeout=3) as r:
             return json.load(r)["state"]
 
@@ -155,6 +155,12 @@ def run(args):
     tx = None if args.mode == "monitor" or args.dry_run else socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     lvl = Level(args.attack, args.decay, floor_peak=args.min_peak, curve=args.curve)
     gate, was_open = Gate(args.gate), None
+    np = None                               # titulo -> paleta (opcional)
+    if args.now_playing:
+        from nowplaying import NowPlaying
+        np = NowPlaying(args.now_playing, args.np_package, args.np_interval, args.cache,
+                        log=lambda m: print(m, flush=True))
+        np.start()
     t0 = last = time.monotonic()
     next_frame, next_print, seq, n, bad, last_pkt = t0, t0 + 1.0, 0, 0, 0, t0
     smooth = 0.0                            # ultimo volumen suavizado recibido
@@ -182,8 +188,10 @@ def run(args):
         if is_open != was_open:             # avisa solo cuando cambia
             print(f"compuerta {'abierta: enviando DDP' if is_open else 'cerrada: WLED usa su preset'}", flush=True)
             was_open = is_open
+            if np:                          # solo consulta la tele mientras se esta viendo algo
+                np.active.set() if is_open else np.active.clear()
         if args.mode == "render" and is_open and not silent:
-            frame = render(value, args.softness, args.floor)
+            frame = render(value, args.softness, args.floor, np.palette if np else COLORS)
             seq += 1
             if tx:
                 tx.sendto(ddp_packet(frame, seq), (args.host, DDP_PORT))
@@ -207,6 +215,10 @@ def main(argv=None):
     ap.add_argument("--min-peak", type=float, default=100.0, help="volumen que llena la barra como minimo")
     ap.add_argument("--curve", type=float, default=1.5, help="exponente de la curva (>1 aplana lo moderado)")
     ap.add_argument("--gate", default="", help="'entidad=estado' de HA; solo envia si coincide")
+    ap.add_argument("--now-playing", default="", help="media_player ADB de HA para leer titulo/estado ('' = apagado)")
+    ap.add_argument("--np-package", default="com.stremio.one", help="app cuya sesion multimedia se lee")
+    ap.add_argument("--np-interval", type=float, default=15.0, help="segundos entre consultas")
+    ap.add_argument("--cache", default="", help="fichero JSON de cache de paletas")
     ap.add_argument("--duration", type=float, default=None, help="segundos (por defecto, sin fin)")
     ap.add_argument("--dry-run", action="store_true", help="calcula pero no envia DDP")
     args = ap.parse_args(argv)
