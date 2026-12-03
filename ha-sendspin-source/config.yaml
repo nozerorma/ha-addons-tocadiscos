@@ -1,0 +1,26 @@
+# Local Home Assistant add-on: captures the UCA222 line-in (turntable) and offers it
+# to Music Assistant as a Sendspin "source" (Live Input).
+name: Sendspin Source (tocadiscos)
+version: "0.1.0"
+slug: sendspin_source
+description: Streams the USB line-in (UCA222) to Music Assistant as a Live Input.
+arch:
+  - aarch64
+  - amd64
+startup: services
+boot: auto
+init: false
+host_network: true   # mDNS discovery: Music Assistant must reach the source on port 8929
+audio: true          # PulseAudio socket of the host (UCA222 is the default input)
+options:
+  name: Tocadiscos
+  audio_device: default
+  codec: flac
+  signal_threshold: -50
+  log_level: INFO
+schema:
+  name: str
+  audio_device: str
+  codec: list(pcm|opus|flac)
+  signal_threshold: int(-90,-1)
+  log_level: list(DEBUG|INFO|WARNING|ERROR)
