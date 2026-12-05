@@ -177,6 +177,21 @@ class HAClient:
     def set_state(self, entity, state, attrs):
         self._req("POST", "/states/" + entity, {"state": state, "attributes": attrs})
 
+    def states(self):
+        return self._req("GET", "/states")
+
+    def call_service(self, domain, service, data):
+        return self._req("POST", f"/services/{domain}/{service}", data)
+
+    def picture(self, path):
+        """Bytes de una caratula: URL absoluta (CDN) o ruta relativa de HA (con autenticacion)."""
+        if path.startswith("http"):
+            return http_fetch(path)
+        root = self.base[:-4] if self.base.endswith("/api") else self.base
+        req = urllib.request.Request(root + path, headers={"Authorization": "Bearer " + self.token})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.read()
+
 
 def http_fetch(url):
     req = urllib.request.Request(url, headers={"User-Agent": "wled-sound-bridge/0.2"})

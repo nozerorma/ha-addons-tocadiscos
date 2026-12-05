@@ -4,6 +4,9 @@ import json
 import struct
 import unittest
 
+import animals as an
+import modes as md
+import musicsrc as ms
 import nowplaying as np_mod
 import wled_sound_bridge as w
 
@@ -225,6 +228,149 @@ class NowPlayingTest(unittest.TestCase):
             a, b = old.update(40.0, 0.03), new.update(40.0, 0.03)       # dialogo medio-bajo
         self.assertGreater(b, a + 0.2)
         self.assertLessEqual(max(new.update(255.0, 0.03) for _ in range(100)), 1.0)
+
+class FireTest(unittest.TestCase):
+    def test_only_horizontal_strips_and_heat_decreases_upwards(self):
+        f = md.Fire(seed=1)
+        sums = [0.0, 0.0, 0.0]
+        for i in range(400):
+            f.step(1 / 30)
+            if i > 100:
+                fr = f.frame()
+                for r, rows in enumerate((md.BOTTOM1, md.BOTTOM2, md.TOP)):
+                    sums[r] += sum(sum(fr[led]) for led, _ in rows)
+        self.assertGreater(sums[0], sums[1])
+        self.assertGreater(sums[1], sums[2])                        # base > cuerpo > brasas
+        side = {led for led, _ in md.RIGHT} | {led for led, _ in md.LEFT}
+        self.assertTrue(side.isdisjoint(f.frame()))                 # laterales apagados
+        self.assertEqual(len(f.frame()), 29 + 30 + 29)
+
+    def test_heat_color_ramp(self):
+        self.assertEqual(md.heat_color(0.0), (0, 0, 0))
+        r, g, b = md.heat_color(1.0)
+        self.assertTrue(r > 200 and g > 180)                        # llama casi amarilla
+
+
+class MusicModeTest(unittest.TestCase):
+    PAL = [(40, 10, 10), (200, 40, 30), (250, 160, 120)]
+
+    def lit(self, px, leds): return sum(1 for led in leds if sum(px[led]) > 60)
+
+    def test_centre_fills_bottom_to_top_and_sides_are_bars(self):
+        rows = [[led for led, _ in r] for r in (md.BOTTOM1, md.BOTTOM2, md.TOP)]
+        low = md.render_music(0.2, 0.0, 0.0, self.PAL, 0.0)
+        mid = md.render_music(0.5, 0.0, 0.0, self.PAL, 0.0)
+        high = md.render_music(1.0, 1.0, 0.5, self.PAL, 0.0)
+        self.assertGreater(self.lit(low, rows[0]), 20)              # primero la fila de abajo
+        self.assertEqual(self.lit(low, rows[2]), 0)
+        self.assertGreater(self.lit(mid, rows[1]), 5)               # luego la segunda
+        self.assertEqual(self.lit(mid, rows[2]), 0)
+        self.assertGreater(self.lit(high, rows[2]), 20)             # y por ultimo la de arriba
+        left, right = [led for led, _ in md.LEFT], [led for led, _ in md.RIGHT]
+        self.assertEqual((self.lit(high, left), self.lit(high, right)), (14, 7))   # barras independientes
+        heights = [h for led, h in md.RIGHT if sum(high[led]) > 60]
+        self.assertEqual(max(heights), 6)                           # nivel 0.5 -> mitad de la barra
+
+    def test_left_bar_grows_upwards(self):
+        px = md.render_music(0.0, 0.5, 0.0, self.PAL, 0.0)
+        lit_heights = sorted(h for led, h in md.LEFT if sum(px[led]) > 60)
+        self.assertEqual(lit_heights, list(range(7)))               # desde abajo (h=0) hacia arriba
+
+    def test_bands_use_fft_and_fall_back_when_pegged(self):
+        b = md.Bands()
+        fft = [200] * 4 + [0] * 5 + [40] * 6 + [0]                  # graves fuertes, agudos flojos
+        for _ in range(50):
+            l, r = b.update(fft, 0.5, 0.03)
+        self.assertGreater(l, 0.9)
+        self.assertLess(r, 1.01)
+        pegged = [254] * 16                                         # todo saturado: usa el volumen
+        b2 = md.Bands()
+        for _ in range(300):
+            l2, r2 = b2.update(pegged, 0.3, 0.03)
+        self.assertEqual((l2, r2), (0.3, 0.3))
+
+    def test_smoother_rates(self):
+        s = md.Smoother(0.05, 0.5)
+        up = s.update(1.0, 0.1)
+        self.assertGreater(up, 0.8)                                 # ataque rapido
+        down = s.update(0.0, 0.1)
+        self.assertGreater(down, up * 0.7)                          # caida mas lenta
+
+
+class ModeSelectTest(unittest.TestCase):
+    def test_force_delays_next_read(self):
+        s = w.ModeSelect("input_select.x", fetch=lambda e: "Animals", every=2.0)
+        self.assertEqual(s.current(0.0), "animals")
+        s.force("auto", 10.0)
+        self.assertEqual(s.current(11.0), "auto")                   # aun dentro de los 2 s: no relee
+        self.assertEqual(s.current(12.5), "animals")                # luego vuelve a leer a HA
+
+    def test_mapping_with_accents_and_errors(self):
+        for state, mode in (("Hoguera", "hoguera"), ("Música", "musica"), ("Musica", "musica"),
+                            ("Automático", "auto"), ("Animals", "animals"), ("raro", "auto")):
+            self.assertEqual(w.ModeSelect("input_select.x", fetch=lambda e, s=state: s).current(0.0), mode)
+        def boom(_): raise OSError
+        self.assertEqual(w.ModeSelect("input_select.x", fetch=boom).current(0.0), "auto")
+        self.assertEqual(w.ModeSelect("").current(0.0), "auto")
+
+
+class MusicSourceTest(unittest.TestCase):
+    STATES = [
+        {"entity_id": "media_player.chromecast_salon_2", "state": "playing", "attributes": {"media_title": "x"}},
+        {"entity_id": "media_player.samsung_tv", "state": "playing", "attributes": {"device_class": "tv"}},
+        {"entity_id": "media_player.echo_a", "state": "playing", "attributes": {"media_title": "Sin portada"}},
+        {"entity_id": "media_player.echo_pair", "state": "playing",
+         "attributes": {"media_title": "Nocturne", "media_artist": "Chopin", "entity_picture": "/api/media_player_proxy/x"}},
+        {"entity_id": "media_player.otro", "state": "idle", "attributes": {"media_title": "no"}},
+    ]
+
+    def test_pick_player_skips_tv_and_prefers_cover(self):
+        p = ms.pick_player(self.STATES)
+        self.assertEqual((p["entity"], p["title"], p["artist"]), ("media_player.echo_pair", "Nocturne", "Chopin"))
+        self.assertIsNone(ms.pick_player([self.STATES[0], self.STATES[1], self.STATES[4]]))
+
+    def test_poll_builds_palette_from_cover_and_caches(self):
+        from PIL import Image
+        buf = io.BytesIO(); Image.new("RGB", (60, 60), (30, 90, 200)).save(buf, "PNG")
+        calls = []
+
+        class FakeHA:
+            def states(self): return MusicSourceTest.STATES
+            def picture(self, path): calls.append(path); return buf.getvalue()
+
+        src = ms.MusicSource(ha=FakeHA(), log=lambda m: None)
+        src.poll()
+        self.assertTrue(src.playing and src.title == "Nocturne")
+        self.assertTrue(all(c[2] > c[0] for c in src.palette))      # caratula azul -> paleta azulada
+        src.poll()
+        self.assertEqual(len(calls), 1)                             # misma cancion: sin descargar otra vez
+
+
+PRESETS = {
+    "100": {"playlist": {"ps": [200, 211], "dur": [850, 1030], "transition": [70, 70]}},
+    "200": {"seg": [{"col": [[255, 180, 120], [120, 90, 70], [80, 120, 160]]}]},
+    "211": {"seg": [{"col": [[210, 160, 140], [120, 90, 70], [90, 120, 160]]}]},
+}
+
+
+class AnimalsTest(unittest.TestCase):
+    def test_timeline_durations_and_fade(self):
+        tl = an.Timeline(an.build_timeline(PRESETS))
+        self.assertEqual(round(tl.total), 188)                      # 85 s + 103 s
+        self.assertEqual(tl.palette_at(10)[0], (255, 180, 120))
+        mid = tl.palette_at(85 + 3.5)[0]                            # a mitad del fundido de 7 s
+        self.assertTrue(210 < mid[0] < 255)
+        self.assertEqual(tl.palette_at(85 + 20)[0], (210, 160, 140))
+        self.assertFalse(tl.done(187)); self.assertTrue(tl.done(188))
+
+    def test_fetch_presets_falls_back_to_cache(self):
+        import os, tempfile
+        d = tempfile.mkdtemp()
+        cache = os.path.join(d, "p.json")
+        json.dump(PRESETS, open(cache, "w"))
+        self.assertEqual(an.fetch_presets("203.0.113.1", cache, timeout=0.2), PRESETS)   # host inalcanzable
+        with self.assertRaises(Exception):
+            an.fetch_presets("203.0.113.1", None, timeout=0.2)
 
 
 if __name__ == "__main__":

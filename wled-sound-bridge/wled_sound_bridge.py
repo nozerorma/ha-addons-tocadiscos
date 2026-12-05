@@ -25,7 +25,12 @@ import socket
 import struct
 import sys
 import time
+import unicodedata
 import urllib.request
+
+from animals import Timeline, build_timeline, fetch_presets
+from modes import Bands, Fire, Smoother, render_music, to_frame
+from nowplaying import HAClient
 
 SYNC_PORT, SYNC_GROUP, DDP_PORT = 11988, "239.0.0.1", 4048
 N_LEDS = 120
@@ -123,14 +128,20 @@ def open_sync_socket():
     return s
 
 
-def wled_live_off(host):
-    """Saca a WLED del modo en vivo (DDP) para que acepte de nuevo cambios de preset."""
+def wled_set(host, payload):
+    """POST al estado JSON de WLED. True si respondio."""
     try:
-        req = urllib.request.Request(f"http://{host}/json/state", data=b'{"live":false}', method="POST",
+        req = urllib.request.Request(f"http://{host}/json/state", data=json.dumps(payload).encode(), method="POST",
                                      headers={"Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=3).read()
+        return True
     except Exception:
-        pass
+        return False
+
+
+def wled_live_off(host):
+    """Saca a WLED del modo en vivo (DDP) para que acepte de nuevo cambios de preset."""
+    wled_set(host, {"live": False})
 
 
 class Gate:
@@ -162,6 +173,32 @@ class Gate:
         return self._open
 
 
+class ModeSelect:
+    """Modo elegido en HA (input_select): 'auto', 'hoguera' o 'musica'. Sin entidad o con error: auto."""
+
+    def __init__(self, entity, fetch=None, every=2.0):
+        self.entity, self.every = entity, every
+        self.fetch = fetch or Gate._ha_state
+        self._t, self._mode = -1e9, "auto"
+
+    def force(self, mode, now):
+        """Fija el modo local y retrasa la proxima lectura de HA para dar tiempo a que se actualice."""
+        self._mode, self._t = mode, now
+
+    def current(self, now):
+        if not self.entity:
+            return "auto"
+        if now - self._t >= self.every:
+            self._t = now
+            try:
+                s = unicodedata.normalize("NFKD", self.fetch(self.entity)).encode("ascii", "ignore").decode().lower()
+                self._mode = ("hoguera" if s.startswith("hogu") else "musica" if s.startswith("mus")
+                              else "animals" if s.startswith("anim") else "auto")
+            except Exception:
+                self._mode = "auto"
+        return self._mode
+
+
 def run(args):
     rx = open_sync_socket()
     tx = None if args.mode == "monitor" or args.dry_run else socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -175,6 +212,16 @@ def run(args):
                         genre_weight=args.genre_weight, log=lambda m: print(m, flush=True),
                         on_not_playing=None if args.dry_run else (lambda: wled_live_off(args.host)))
         np.start()
+    modes_sel, mode, powered = ModeSelect(args.mode_entity), "auto", True
+    fire, music = Fire(), None
+    if args.mode_entity:
+        from musicsrc import MusicSource
+        music = MusicSource(log=lambda m: print(m, flush=True))
+        music.start()
+    fast = Level(0.05, 0.25, floor_peak=args.min_peak, curve=args.curve, peak_decay=args.peak_decay, boost=args.boost)
+    center, bands = Smoother(0.35, 1.5), Bands()
+    timeline, t_mode, ha = None, 0.0, None
+    sides, fft, t_anim, next_power = (Smoother(0.05, 0.22), Smoother(0.05, 0.22)), (0,) * 16, 0.0, 0.0
     t0 = last = time.monotonic()
     next_frame, next_print, seq, n, bad, last_pkt = t0, t0 + 1.0, 0, 0, 0, t0
     smooth = 0.0                            # ultimo volumen suavizado recibido
@@ -190,7 +237,7 @@ def run(args):
                 continue
             n += 1
             last_pkt = time.monotonic()
-            smooth = pkt["smooth"]
+            smooth, fft = pkt["smooth"], pkt["fft"]
         now = time.monotonic()
         if now < next_frame:
             continue
@@ -198,17 +245,67 @@ def run(args):
         dt, last = now - last, now
         silent = now - last_pkt > 2.0       # el ESP32 dejo de emitir
         value = lvl.update(0.0 if silent else smooth, dt)
-        is_open = gate.open(now)
+        t_anim += dt
+        new_mode = modes_sel.current(now)
+        if new_mode != mode:                # cambio de modo desde HA
+            print(f"modo: {mode} -> {new_mode}", flush=True)
+            mode, powered, t_mode = new_mode, new_mode == "auto", now
+            if mode == "animals":           # linea de tiempo de la playlist ANIMALS (se lee de WLED, con cache)
+                try:
+                    timeline = Timeline(build_timeline(fetch_presets(args.animals_host, args.animals_cache),
+                                                       args.animals_playlist))
+                    print(f"animals: playlist de {timeline.total:.0f} s", flush=True)
+                except Exception as e:
+                    timeline = None
+                    print(f"animals: no pude cargar la playlist ({type(e).__name__}: {e})", flush=True)
+            if music:
+                music.set_active(mode == "musica")
+            if mode == "auto" and tx:
+                wled_live_off(args.host)
+        is_open = gate.open(now) and mode == "auto"
         if is_open != was_open:             # avisa solo cuando cambia
             print(f"compuerta {'abierta: enviando DDP' if is_open else 'cerrada: WLED usa su preset'}", flush=True)
             was_open = is_open
             if np:                          # solo consulta la tele mientras se esta viendo algo
                 np.set_active(is_open)
-            if not is_open and tx:
+            if not is_open and tx and mode == "auto":
                 wled_live_off(args.host)
-        playing = np is None or np.state == "playing"   # en pausa o menu: WLED vuelve a su modo general
-        if args.mode == "render" and is_open and playing and not silent:
-            frame = render(value, args.softness, args.floor, np.palette if np else COLORS)
+        if mode != "auto" and not powered and tx and now >= next_power:   # enciende la tira al entrar en el modo
+            powered = wled_set(args.host, {"on": True, "bri": args.fire_bri if mode == "hoguera" else args.music_bri})
+            next_power = now + 5.0          # si WLED no responde (sin corriente), reintenta
+        frame = None
+        if args.mode == "render":
+            if mode == "hoguera":
+                fire.step(dt)
+                frame = to_frame(fire.frame())
+            elif mode in ("musica", "animals"):
+                vol = fast.update(0.0 if silent else smooth, dt)
+                left, right = bands.update(fft, vol, dt)
+                pal = None
+                if mode == "musica" and music and music.playing:
+                    pal = music.palette
+                elif mode == "animals" and timeline:
+                    if timeline.done(now - t_mode):         # termino el disco: de vuelta a Automatico
+                        print("animals: fin de la playlist, vuelvo a Automatico", flush=True)
+                        try:
+                            (ha or HAClient()).call_service("input_select", "select_option",
+                                                            {"entity_id": args.mode_entity, "option": "Autom\u00e1tico"})
+                            mode = "auto"
+                            modes_sel.force("auto", now)    # evita reentrar si la lectura en cache aun dice animals
+                            if tx:
+                                wled_live_off(args.host)
+                        except Exception as e:           # sin poder cambiar HA: se queda quieto, sin reiniciar
+                            print(f"animals: no pude cambiar el modo ({type(e).__name__})", flush=True)
+                        timeline = None
+                    else:
+                        c1, c2, c3 = timeline.palette_at(now - t_mode)
+                        pal = [c3, c1, c2]                  # render_music usa [1] como principal y [2] como acento
+                if pal:
+                    frame = to_frame(render_music(center.update(value, dt), sides[0].update(left, dt),
+                                                  sides[1].update(right, dt), pal, t_anim))
+            elif is_open and (np is None or np.state == "playing") and not silent:
+                frame = render(value, args.softness, args.floor, np.palette if np else COLORS)
+        if frame:
             seq += 1
             if tx:
                 tx.sendto(ddp_packet(frame, seq), (args.host, DDP_PORT))
@@ -239,6 +336,12 @@ def main(argv=None):
     ap.add_argument("--np-package", default="com.stremio.one", help="app cuya sesion multimedia se lee")
     ap.add_argument("--np-interval", type=float, default=15.0, help="segundos entre consultas")
     ap.add_argument("--cache", default="", help="fichero JSON de cache de paletas")
+    ap.add_argument("--mode-entity", default="", help="input_select de HA con el modo (Automatico/Hoguera/Musica)")
+    ap.add_argument("--animals-host", default="192.168.1.143", help="WLED con la playlist ANIMALS")
+    ap.add_argument("--animals-playlist", default="100", help="id del preset playlist")
+    ap.add_argument("--animals-cache", default="", help="cache de presets.json")
+    ap.add_argument("--fire-bri", type=int, default=30, help="brillo de WLED al entrar en hoguera")
+    ap.add_argument("--music-bri", type=int, default=30, help="brillo de WLED al entrar en musica")
     ap.add_argument("--duration", type=float, default=None, help="segundos (por defecto, sin fin)")
     ap.add_argument("--dry-run", action="store_true", help="calcula pero no envia DDP")
     args = ap.parse_args(argv)

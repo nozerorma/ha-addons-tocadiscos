@@ -11,6 +11,9 @@ argv = ["python3", "-u", "/wled_sound_bridge.py", "render",
         "--min-peak", str(o["min_peak"]), "--curve", str(o["curve"]), "--boost", str(o["boost"]),
         "--peak-decay", str(o["peak_decay"]), "--genre-weight", str(o["genre_weight"]),
         "--now-playing", o["now_playing"], "--np-package", o["np_package"],
-        "--np-interval", str(o["np_interval"]), "--cache", "/data/palette_cache.json"]
+        "--np-interval", str(o["np_interval"]), "--cache", "/data/palette_cache.json",
+        "--mode-entity", o["mode_entity"], "--fire-bri", str(o["fire_bri"]), "--music-bri", str(o["music_bri"]),
+        "--animals-host", o["animals_host"], "--animals-playlist", o["animals_playlist"],
+        "--animals-cache", "/data/animals_presets.json"]
 os.execvp(argv[0], argv)
 EOF
