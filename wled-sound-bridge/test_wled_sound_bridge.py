@@ -5,6 +5,7 @@ import struct
 import unittest
 
 import animals as an
+import videotl as vt
 import modes as md
 import musicsrc as ms
 import nowplaying as np_mod
@@ -371,6 +372,93 @@ class AnimalsTest(unittest.TestCase):
         self.assertEqual(an.fetch_presets("203.0.113.1", cache, timeout=0.2), PRESETS)   # host inalcanzable
         with self.assertRaises(Exception):
             an.fetch_presets("203.0.113.1", None, timeout=0.2)
+
+
+class VideoTimelineTest(unittest.TestCase):
+    def make(self, frames_rgb, fps=2, **kw):
+        import os, tempfile
+        path = os.path.join(tempfile.mkdtemp(), "t.anv")
+        leds = [10, 11]
+        data = b"".join(bytes(sum(([r, g, b], [r, g, b]), [])) for r, g, b in frames_rgb)
+        vt.write_anv(path, data, leds, fps)
+        return vt.VideoTimeline(path, **kw)
+
+    def test_roundtrip_and_interpolation(self):
+        tl = self.make([(0, 0, 0), (100, 50, 0), (200, 100, 0)], sat=1.0, gain=1.0)
+        self.assertEqual((tl.n, tl.duration, sorted(tl.leds)), (3, 1.5, [10, 11]))
+        self.assertEqual(tl.frame(0.0)[10], (0.0, 0.0, 0.0))
+        r, g, b = tl.frame(0.25)[10]                                # a mitad entre fotograma 0 y 1
+        self.assertAlmostEqual(r, 50.0); self.assertAlmostEqual(g, 25.0)
+        self.assertTrue(tl.done(1.5) and not tl.done(1.4))
+
+    def test_saturation_and_gain(self):
+        flat = self.make([(120, 120, 120)], sat=2.0, gain=1.0).frame(0)[10]
+        self.assertTrue(all(abs(c - 120) < 1 for c in flat))        # un gris no cambia con la saturacion
+        tint = self.make([(150, 100, 50)], sat=1.0, gain=1.0).frame(0)[10]
+        more = self.make([(150, 100, 50)], sat=2.0, gain=1.0).frame(0)[10]
+        self.assertGreater(more[0] - more[2], tint[0] - tint[2])    # mas saturado
+        self.assertEqual(self.make([(200, 200, 200)], sat=1.0, gain=3.0).frame(0)[10], (255.0, 255.0, 255.0))
+
+    def test_gamma_lifts_darks(self):
+        base = self.make([(40, 40, 40)], sat=1.0, gain=1.0, gamma=1.0).frame(0)[10][0]
+        lift = self.make([(40, 40, 40)], sat=1.0, gain=1.0, gamma=0.6).frame(0)[10][0]
+        self.assertAlmostEqual(base, 40.0)
+        self.assertAlmostEqual(lift, 83.9, delta=0.5)                   # (40/255)^0.6 * 255
+        self.assertEqual(self.make([(255, 255, 255)], sat=1.0, gain=1.0, gamma=0.6).frame(0)[10][0], 255.0)
+
+    def test_bad_file(self):
+        import os, tempfile
+        p = os.path.join(tempfile.mkdtemp(), "x.anv"); open(p, "wb").write(b"nope")
+        with self.assertRaises(ValueError):
+            vt.VideoTimeline(p)
+
+    def test_clock(self):
+        c = vt.VideoClock(); c.anchor(10.0, 92.0)
+        self.assertEqual(c.time(15.0), 97.0)
+        c.anchor(20.0, 1116.0)
+        self.assertEqual(c.time(20.5), 1116.5)
+
+
+class TrackTest(unittest.TestCase):
+    def test_track_key(self):
+        for title, clock, key in (("Pigs on the Wing, Part 1", 0, "potw1"), ("Pigs on the Wing (Part Two)", 0, "potw2"),
+                                  ("Pigs on the Wing", 10, "potw1"), ("Pigs on the Wing", 2400, "potw2"),
+                                  ("Dogs", 0, "dogs"), ("Pigs (Three Different Ones)", 0, "pigs"),
+                                  ("Sheep", 0, "sheep"), ("Wish You Were Here", 0, None), (None, 0, None)):
+            self.assertEqual(vt.track_key(title, clock), key, title)
+
+    def test_find_track_player_with_position(self):
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        states = [{"entity_id": "media_player.echo_pair", "state": "playing",
+                   "attributes": {"media_title": "Dogs", "media_artist": "Pink Floyd", "media_position": 30,
+                                  "media_position_updated_at": now}},
+                  {"entity_id": "media_player.chromecast_x", "state": "playing", "attributes": {"media_title": "Sheep"}}]
+        f = vt.find_track(states)
+        self.assertEqual((f["key"], f["source"]), ("dogs", "player"))
+        self.assertTrue(30 <= f["position"] < 32)
+        states[0]["attributes"]["media_artist"] = "Someone Else"
+        self.assertIsNone(vt.find_track(states))                     # otro artista: se ignora (y el Chromecast no cuenta)
+
+    def test_find_track_vinyl_sensor(self):
+        states = [{"entity_id": "sensor.vinyl_listener_vinyl_title", "state": "Sheep", "attributes": {}},
+                  {"entity_id": "sensor.vinyl_listener_vinyl_artist", "state": "Pink Floyd", "attributes": {}}]
+        f = vt.find_track(states)
+        self.assertEqual((f["key"], f["source"], f["position"]), ("sheep", "vinyl", None))
+        states[0]["state"] = "unknown"
+        self.assertIsNone(vt.find_track(states))
+
+    def test_anchor_thread_poll_emits_once_per_track(self):
+        class FakeHA:
+            seq = iter(["Dogs", "Dogs", "Pigs (Three Different Ones)"])
+            def states(self):
+                return [{"entity_id": "media_player.x", "state": "playing", "attributes": {"media_title": next(self.seq)}}]
+        a = vt.AnimalsAnchor(FakeHA(), vt.VideoClock(), log=lambda m: None)
+        a.poll(1.0); first = a.event
+        a.poll(2.0)
+        self.assertIs(a.event, first)                                # misma pista: sin evento nuevo
+        a.poll(3.0)
+        self.assertEqual(a.event["key"], "pigs")
 
 
 if __name__ == "__main__":

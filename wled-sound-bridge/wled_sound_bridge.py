@@ -31,6 +31,7 @@ import urllib.request
 from animals import Timeline, build_timeline, fetch_presets
 from modes import Bands, Fire, Smoother, render_music, to_frame
 from nowplaying import HAClient
+from videotl import AnimalsAnchor, VideoClock, VideoTimeline, download
 
 SYNC_PORT, SYNC_GROUP, DDP_PORT = 11988, "239.0.0.1", 4048
 N_LEDS = 120
@@ -199,6 +200,21 @@ class ModeSelect:
         return self._mode
 
 
+def animals_finish(args, modes_sel, tx, now):
+    """Termino el disco: pone el modo en Automatico en HA. True si se cambio."""
+    print("animals: fin del disco, vuelvo a Automatico", flush=True)
+    try:
+        HAClient().call_service("input_select", "select_option",
+                                {"entity_id": args.mode_entity, "option": "Autom\u00e1tico"})
+        modes_sel.force("auto", now)        # evita reentrar si la lectura en cache aun dice animals
+        if tx:
+            wled_live_off(args.host)
+        return True
+    except Exception as e:                  # sin poder cambiar HA: se queda quieto, sin reiniciar
+        print(f"animals: no pude cambiar el modo ({type(e).__name__})", flush=True)
+        return False
+
+
 def run(args):
     rx = open_sync_socket()
     tx = None if args.mode == "monitor" or args.dry_run else socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -221,6 +237,10 @@ def run(args):
     fast = Level(0.05, 0.25, floor_peak=args.min_peak, curve=args.curve, peak_decay=args.peak_decay, boost=args.boost)
     center, bands = Smoother(0.35, 1.5), Bands()
     timeline, t_mode, ha = None, 0.0, None
+    vtl, vclock, seen_ev, anchor = None, VideoClock(), None, None     # ambilight del video (modo Animals)
+    if args.mode_entity:
+        anchor = AnimalsAnchor(HAClient(), vclock, log=lambda m: print(m, flush=True))
+        anchor.start()
     sides, fft, t_anim, next_power = (Smoother(0.05, 0.22), Smoother(0.05, 0.22)), (0,) * 16, 0.0, 0.0
     t0 = last = time.monotonic()
     next_frame, next_print, seq, n, bad, last_pkt = t0, t0 + 1.0, 0, 0, 0, t0
@@ -250,7 +270,21 @@ def run(args):
         if new_mode != mode:                # cambio de modo desde HA
             print(f"modo: {mode} -> {new_mode}", flush=True)
             mode, powered, t_mode = new_mode, new_mode == "auto", now
-            if mode == "animals":           # linea de tiempo de la playlist ANIMALS (se lee de WLED, con cache)
+            vtl, timeline = None, None
+            if mode == "animals":           # 1) ambilight del video si hay .anv; 2) si no, playlist ANIMALS de WLED
+                try:
+                    if args.animals_video and not os.path.exists(args.animals_video) and args.animals_video_url:
+                        download(args.animals_video_url, args.animals_video)
+                        print("animals: linea de tiempo del video descargada", flush=True)
+                    if args.animals_video and os.path.exists(args.animals_video):
+                        vtl = VideoTimeline(args.animals_video, args.video_sat, args.video_gain, args.video_gamma)
+                        vclock.anchor(now, vtl.starts["potw1"])
+                        seen_ev = None
+                        print(f"animals: ambilight del video ({vtl.duration:.0f} s)", flush=True)
+                except Exception as e:
+                    vtl = None
+                    print(f"animals: no pude cargar el video ({type(e).__name__}: {e})", flush=True)
+            if mode == "animals" and vtl is None:
                 try:
                     timeline = Timeline(build_timeline(fetch_presets(args.animals_host, args.animals_cache),
                                                        args.animals_playlist))
@@ -260,6 +294,8 @@ def run(args):
                     print(f"animals: no pude cargar la playlist ({type(e).__name__}: {e})", flush=True)
             if music:
                 music.set_active(mode == "musica")
+            if anchor:
+                (anchor.active.set if mode == "animals" else anchor.active.clear)()
             if mode == "auto" and tx:
                 wled_live_off(args.host)
         is_open = gate.open(now) and mode == "auto"
@@ -271,13 +307,27 @@ def run(args):
             if not is_open and tx and mode == "auto":
                 wled_live_off(args.host)
         if mode != "auto" and not powered and tx and now >= next_power:   # enciende la tira al entrar en el modo
-            powered = wled_set(args.host, {"on": True, "bri": args.fire_bri if mode == "hoguera" else args.music_bri})
+            powered = wled_set(args.host, {"on": True, "bri": args.fire_bri if mode == "hoguera"
+                                           else args.animals_bri if mode == "animals" else args.music_bri})
             next_power = now + 5.0          # si WLED no responde (sin corriente), reintenta
         frame = None
         if args.mode == "render":
             if mode == "hoguera":
                 fire.step(dt)
                 frame = to_frame(fire.frame())
+            elif mode == "animals" and vtl:
+                ev = anchor.event if anchor else None
+                if ev and ev is not seen_ev:        # nueva pista: reengancha el reloj del video
+                    seen_ev = ev
+                    pos = ev["position"] if ev["position"] is not None else (args.vinyl_lag if ev["source"] == "vinyl" else 0.0)
+                    vclock.anchor(ev["at"], vtl.starts[ev["key"]] + pos)
+                vt = vclock.time(now)
+                if vtl.done(vt):
+                    if animals_finish(args, modes_sel, tx, now):
+                        mode = "auto"
+                    vtl = None
+                else:
+                    frame = to_frame(vtl.frame(vt))
             elif mode in ("musica", "animals"):
                 vol = fast.update(0.0 if silent else smooth, dt)
                 left, right = bands.update(fft, vol, dt)
@@ -286,16 +336,8 @@ def run(args):
                     pal = music.palette
                 elif mode == "animals" and timeline:
                     if timeline.done(now - t_mode):         # termino el disco: de vuelta a Automatico
-                        print("animals: fin de la playlist, vuelvo a Automatico", flush=True)
-                        try:
-                            (ha or HAClient()).call_service("input_select", "select_option",
-                                                            {"entity_id": args.mode_entity, "option": "Autom\u00e1tico"})
+                        if animals_finish(args, modes_sel, tx, now):
                             mode = "auto"
-                            modes_sel.force("auto", now)    # evita reentrar si la lectura en cache aun dice animals
-                            if tx:
-                                wled_live_off(args.host)
-                        except Exception as e:           # sin poder cambiar HA: se queda quieto, sin reiniciar
-                            print(f"animals: no pude cambiar el modo ({type(e).__name__})", flush=True)
                         timeline = None
                     else:
                         c1, c2, c3 = timeline.palette_at(now - t_mode)
@@ -340,6 +382,13 @@ def main(argv=None):
     ap.add_argument("--animals-host", default="192.168.1.143", help="WLED con la playlist ANIMALS")
     ap.add_argument("--animals-playlist", default="100", help="id del preset playlist")
     ap.add_argument("--animals-cache", default="", help="cache de presets.json")
+    ap.add_argument("--animals-video", default="", help="linea de tiempo .anv (ambilight del video)")
+    ap.add_argument("--animals-video-url", default="", help="de donde descargarla la primera vez (red local)")
+    ap.add_argument("--video-sat", type=float, default=1.5, help="saturacion del ambilight del video")
+    ap.add_argument("--video-gain", type=float, default=1.8, help="ganancia del ambilight del video")
+    ap.add_argument("--video-gamma", type=float, default=0.6, help="<1 levanta los oscuros del ambilight del video")
+    ap.add_argument("--vinyl-lag", type=float, default=12.0, help="s que tarda Vinyl Listener en identificar la pista")
+    ap.add_argument("--animals-bri", type=int, default=60, help="brillo de WLED al entrar en Animals")
     ap.add_argument("--fire-bri", type=int, default=30, help="brillo de WLED al entrar en hoguera")
     ap.add_argument("--music-bri", type=int, default=30, help="brillo de WLED al entrar en musica")
     ap.add_argument("--duration", type=float, default=None, help="segundos (por defecto, sin fin)")
