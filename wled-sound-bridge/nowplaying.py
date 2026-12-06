@@ -220,6 +220,9 @@ class HAClient:
     def attr(self, entity, name):
         return self._req("GET", "/states/" + entity)["attributes"].get(name)
 
+    def calendar_events(self, entity, start, end):
+        return self._req("GET", f"/calendars/{entity}?start={start}&end={end}")
+
     def call_service(self, domain, service, data):
         return self._req("POST", f"/services/{domain}/{service}", data)
 

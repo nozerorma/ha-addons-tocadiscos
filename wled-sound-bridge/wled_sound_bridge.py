@@ -28,6 +28,7 @@ import time
 import unicodedata
 import urllib.request
 
+from football import DEFAULT_APPS, FootballWatcher, football_active
 from bedroom import EmberLine, ddp_chunks, music_line, palette_from_frame
 from animals import Timeline, build_timeline, fetch_presets
 from modes import Bands, Fire, Smoother, render_music, to_frame
@@ -229,6 +230,11 @@ def run(args):
                          log=lambda m: print(m, flush=True))
         tone.start()
     default_pal = tone.palette if tone else (lambda: list(COLORS))
+    fb, fb_apps = None, tuple(a for a in args.football_apps.split(",") if a) or DEFAULT_APPS
+    if args.football_calendars or args.football_boolean:          # tono de futbol (a mano o por calendario)
+        fb = FootballWatcher(HAClient(), [c for c in args.football_calendars.split(",") if c], args.football_boolean,
+                             host=args.host, cache_path=args.tone_cache, log=lambda m: print(m, flush=True))
+        fb.start()
     np = None                               # titulo -> paleta (opcional)
     if args.now_playing:
         from nowplaying import NowPlaying
@@ -364,6 +370,8 @@ def run(args):
                     b_pal = pal
             elif is_open and (np is None or np.state == "playing") and not silent:
                 pal = music.palette if (np and np.is_music and music and music.playing) else (np.palette if np else default_pal())
+                if fb and football_active(fb.live, bool(np and np.state == "playing"), np.app if np else "", fb_apps, fb.manual):
+                    pal = fb.palette()                  # el futbol manda sobre la paleta del titulo
                 frame = render(value, args.softness, args.floor, pal)
         if frame:
             seq += 1
@@ -424,6 +432,9 @@ def main(argv=None):
     ap.add_argument("--bedroom-host", default="", help="WLED del dormitorio para seguir Hoguera/Musica/Animals por DDP ('' = no)")
     ap.add_argument("--bedroom-gate", default="light.animals=on", help="'entidad=estado' de HA: solo sigue si coincide")
     ap.add_argument("--np-foreground", default="", help="media_player del Chromecast cuya app_id indica la app en primer plano")
+    ap.add_argument("--football-calendars", default="", help="calendarios de HA con los partidos ('a,b'); '' = sin calendario")
+    ap.add_argument("--football-boolean", default="", help="input_boolean de HA 'estoy viendo futbol' ('' = sin interruptor)")
+    ap.add_argument("--football-apps", default=",".join(DEFAULT_APPS), help="apps que cuentan como futbol con el calendario")
     ap.add_argument("--phase-entity", default="sensor.fase_solar", help="fase solar de HA: elige el tono del dia ('' = cian fijo)")
     ap.add_argument("--tone-cache", default="", help="cache de presets.json de la tira de la tele")
     ap.add_argument("--fire-speed", type=float, default=0.4, help="velocidad de la hoguera (1 = rapida, 0.4 = lenta)")

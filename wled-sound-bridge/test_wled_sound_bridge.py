@@ -6,6 +6,8 @@ import unittest
 
 import animals as an
 import bedroom as bd
+import datetime as dtm
+import football as fbm
 import videotl as vt
 import modes as md
 import musicsrc as ms
@@ -751,6 +753,61 @@ class NoSessionAppTest(unittest.TestCase):
         n = np_mod.NowPlaying("e", ha=FakeHA(), fetch=lambda u: b'{"metas": []}', foreground="media_player.x", log=lambda m: None)
         n.poll()
         self.assertEqual((n.app, n.state), ("com.stremio.one", "paused"))   # gana la app en primer plano segun ADB
+
+class FootballTest(unittest.TestCase):
+    PRESETS = {"6": {"n": "Fut", "seg": [{"col": [[6, 126, 0], [2, 80, 0], [4, 118, 0]]}]}}
+
+    def test_palette_is_green_and_ordered(self):
+        pal = fbm.football_palette(self.PRESETS)
+        self.assertEqual(len(pal), 3)
+        self.assertTrue(all(c[1] > c[0] and c[1] > c[2] or c == pal[2] for c in pal))      # verdes (el acento es verde palido)
+        self.assertTrue(pal[1][1] > 150 and pal[1][0] < 80)                               # el principal es verde vivo
+        self.assertEqual(fbm.football_palette({}), [tuple(c) for c in fbm.FALLBACK])       # sin preset: verde por defecto
+
+    def test_active_truth_table(self):
+        A = fbm.DEFAULT_APPS
+        self.assertTrue(fbm.football_active(True, True, "com.movistarplus.androidtv", A))   # partido + Movistar sonando
+        self.assertTrue(fbm.football_active(True, True, "com.dazn", A))
+        self.assertFalse(fbm.football_active(True, True, "com.stremio.one", A))             # partido, pero ves otra cosa
+        self.assertFalse(fbm.football_active(True, False, "com.movistarplus.androidtv", A)) # en pausa: no
+        self.assertFalse(fbm.football_active(False, True, "com.movistarplus.androidtv", A)) # sin partido
+        self.assertTrue(fbm.football_active(False, True, "com.stremio.one", A, manual=True))  # a mano, cualquier cosa sonando
+        self.assertFalse(fbm.football_active(False, False, "", A, manual=True))             # a mano pero sin reproducir nada
+
+    def test_calendar_window_margins_manual_and_all_day(self):
+        utc = dtm.timezone.utc
+        kick = dtm.datetime(2026, 12, 6, 15, 15, tzinfo=utc)
+        ev = [{"start": {"dateTime": "2026-12-06T16:15:00+01:00"}, "end": {"dateTime": "2026-12-06T18:00:00+01:00"}, "summary": "Athletic - Real Madrid"},
+              {"start": {"date": "2026-12-06"}, "end": {"date": "2026-12-07"}, "summary": "dia completo"}]
+
+        class FakeHA:
+            def __init__(self): self.pub, self.bool = [], "off"
+            def state(self, e): return self.bool
+            def calendar_events(self, cal, s, e): return ev
+            def set_state(self, e, s, a): self.pub.append((s, a))
+
+        ha = FakeHA()
+        w = fbm.FootballWatcher(ha, ["calendar.real_madrid"], "input_boolean.tele_futbol", log=lambda m: None)
+        for minutes, expected in ((-30, False), (-5, True), (0, True), (105, True), (125, True), (140, False)):   # fin = +105 min; margen 25 min
+            w.refresh(kick + dtm.timedelta(minutes=minutes), mono=0.0)
+            self.assertEqual(w.live, expected, minutes)
+        w.refresh(kick + dtm.timedelta(minutes=-5), mono=0.0)
+        self.assertEqual(w.match, "Athletic - Real Madrid")
+        self.assertEqual(ha.pub[-1][1]["motivo"], "calendario")
+        ha.bool = "on"
+        w.refresh(kick + dtm.timedelta(minutes=300), mono=0.0)                              # fuera de partido pero a mano
+        self.assertTrue(w.manual and w.on and not w.live)
+        self.assertEqual(ha.pub[-1][1]["motivo"], "manual")
+
+    def test_calendar_errors_do_not_crash(self):
+        class FakeHA:
+            def state(self, e): raise OSError("HA caido")
+            def calendar_events(self, *a): raise OSError("sin calendario")
+            def set_state(self, *a): pass
+
+        w = fbm.FootballWatcher(FakeHA(), ["calendar.x"], "input_boolean.x", log=lambda m: None)
+        w.refresh(dtm.datetime(2026, 12, 6, 15, 15, tzinfo=dtm.timezone.utc), mono=0.0)
+        self.assertFalse(w.on)
 
 
 if __name__ == "__main__":
