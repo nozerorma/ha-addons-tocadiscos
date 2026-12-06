@@ -1,6 +1,6 @@
 FROM python:3.12-slim-bookworm
-# Pinned to the upstream commit that added `sendspin source` (main, 2026-12-02; not in the 9.1.0 release yet).
-ARG SENDSPIN_REF=f7a80a81c3b8fee4592d4a1e816ae194043aa0f3
+# Pinned to upstream 7abd629a (main, 2026-12-04): has `sendspin source` and aiosendspin 12, which the MA 2.10.15 server (aiosendspin 11) accepts; the earlier pin (aiosendspin 10.2.2) sent the removed source@v1_support and MA logged "non-compliant client".
+ARG SENDSPIN_REF=7abd629a35b5f147164e7585ed0f5846638cbce9
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git jq libportaudio2 libasound2 libasound2-plugins libpulse0 \
  && pip install --no-cache-dir "git+https://github.com/Sendspin/sendspin-python-cli@${SENDSPIN_REF}" \

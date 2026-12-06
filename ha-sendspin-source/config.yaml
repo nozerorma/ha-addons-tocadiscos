@@ -1,7 +1,7 @@
 # Local Home Assistant add-on: captures the UCA222 line-in (turntable) and offers it
 # to Music Assistant as a Sendspin "source" (Live Input).
 name: Sendspin Source (tocadiscos)
-version: "0.2.0"
+version: "0.2.1"
 slug: sendspin_source
 description: Streams the USB line-in (UCA222) to Music Assistant as a Live Input.
 arch:
