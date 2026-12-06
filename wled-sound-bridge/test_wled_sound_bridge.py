@@ -252,6 +252,51 @@ class FireTest(unittest.TestCase):
         self.assertTrue(r > 200 and g > 180)                        # llama casi amarilla
 
 
+class SlowFireAndSideBarsTest(unittest.TestCase):
+    @staticmethod
+    def activity(**kw):
+        f = md.Fire(seed=5, **kw)
+        prev, tot, n = None, 0.0, 0
+        for i in range(30 * 40):
+            f.step(1 / 30)
+            if i < 150:
+                continue
+            v = {led: sum(c) for led, c in f.frame().items()}
+            if prev:
+                tot += sum(abs(v[k] - prev[k]) for k in v) / len(v)
+                n += 1
+            prev = v
+        return tot / n
+
+    def test_default_fire_is_much_slower_than_the_old_one(self):
+        old = self.activity(speed=1.0, smooth=0.0)
+        self.assertLess(self.activity(), old * 0.2)                 # al menos 5 veces mas lenta
+
+    def test_slow_fire_keeps_the_row_brightness_order(self):
+        f = md.Fire(seed=2)
+        sums = [0.0] * 3
+        for i in range(30 * 40):
+            f.step(1 / 30)
+            if i > 150:
+                fr = f.frame()
+                for r, rows in enumerate((md.BOTTOM1, md.BOTTOM2, md.TOP)):
+                    sums[r] += sum(sum(fr[led]) for led, _ in rows)
+        self.assertGreater(sums[0], sums[1])
+        self.assertGreater(sums[1], sums[2])
+
+    def test_side_bars_only_light_from_the_bottom_up(self):
+        pal = [(0, 0, 0), (200, 40, 30), (250, 160, 120)]
+        px = md.render_music(0.0, 0.0, 0.0, pal, 0.0)
+        for side in (md.LEFT, md.RIGHT):
+            for led, h in side:                                     # en silencio solo el LED de abajo lleva brillo base
+                self.assertEqual(sum(px[led]) > 0, h == 0)
+        px = md.render_music(0.0, 0.5, 0.5, pal, 0.0)
+        for side in (md.LEFT, md.RIGHT):
+            lit = sorted(h for led, h in side if sum(px[led]) > 0)
+            self.assertEqual(lit, list(range(len(lit))))            # tramo continuo que parte de abajo
+            self.assertNotIn(13, lit)                               # el extremo de arriba sigue apagado
+
+
 class MusicModeTest(unittest.TestCase):
     PAL = [(40, 10, 10), (200, 40, 30), (250, 160, 120)]
 

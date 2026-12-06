@@ -229,7 +229,7 @@ def run(args):
                         on_not_playing=None if args.dry_run else (lambda: wled_live_off(args.host)))
         np.start()
     modes_sel, mode, powered = ModeSelect(args.mode_entity), "auto", True
-    fire, music = Fire(), None
+    fire, music = Fire(speed=args.fire_speed), None
     if args.mode_entity:
         from musicsrc import MusicSource
         music = MusicSource(log=lambda m: print(m, flush=True))
@@ -332,8 +332,8 @@ def run(args):
                 vol = fast.update(0.0 if silent else smooth, dt)
                 left, right = bands.update(fft, vol, dt)
                 pal = None
-                if mode == "musica" and music and music.playing:
-                    pal = music.palette
+                if mode == "musica":                        # el micro mueve las barras; HA solo da el color
+                    pal = music.palette if music else COLORS
                 elif mode == "animals" and timeline:
                     if timeline.done(now - t_mode):         # termino el disco: de vuelta a Automatico
                         if animals_finish(args, modes_sel, tx, now):
@@ -389,6 +389,7 @@ def main(argv=None):
     ap.add_argument("--video-gamma", type=float, default=0.6, help="<1 levanta los oscuros del ambilight del video")
     ap.add_argument("--vinyl-lag", type=float, default=12.0, help="s que tarda Vinyl Listener en identificar la pista")
     ap.add_argument("--animals-bri", type=int, default=60, help="brillo de WLED al entrar en Animals")
+    ap.add_argument("--fire-speed", type=float, default=0.4, help="velocidad de la hoguera (1 = rapida, 0.4 = lenta)")
     ap.add_argument("--fire-bri", type=int, default=30, help="brillo de WLED al entrar en hoguera")
     ap.add_argument("--music-bri", type=int, default=30, help="brillo de WLED al entrar en musica")
     ap.add_argument("--duration", type=float, default=None, help="segundos (por defecto, sin fin)")

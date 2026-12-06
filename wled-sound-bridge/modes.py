@@ -34,33 +34,46 @@ def heat_color(h):
 
 class Fire:
     """Hoguera en las tres tiras horizontales: columnas de calor que suben (tipo Fire2012).
-    Bottom1 es la base, Bottom2 el cuerpo de la llama y Top las brasas/chispas altas."""
+    Bottom1 es la base, Bottom2 el cuerpo de la llama y Top las brasas/chispas altas.
+    `speed` escala los pasos de simulacion por segundo (1 = 30/s) y `smooth` es la constante de
+    tiempo (s) con que el color mostrado sigue al calor simulado: juntos dan una llama lenta."""
 
     CELLS = 12
     SAMPLE = (0, 3, 10)                      # celda que lee cada fila: Bottom1, Bottom2, Top
 
-    def __init__(self, width=30, cooling=0.22, sparking=0.65, seed=None):
+    def __init__(self, width=30, cooling=0.22, sparking=0.65, seed=None, speed=0.4, smooth=0.5):
         self.w, self.cooling, self.sparking = width, cooling, sparking
+        self.speed, self.smooth = speed, smooth
         self.rng = random.Random(seed)
         self.heat = [[0.0] * self.CELLS for _ in range(width)]
+        self.shown = [[0.0] * self.CELLS for _ in range(width)]
+        self._acc = 0.0
 
-    def step(self, dt):
-        k = dt * 30.0                        # normaliza a ~30 pasos por segundo
+    def _sim(self):
         for col in self.heat:
             for i in range(self.CELLS):      # enfriamiento aleatorio
-                col[i] = max(0.0, col[i] - self.rng.random() * self.cooling * k)
+                col[i] = max(0.0, col[i] - self.rng.random() * self.cooling)
             for i in range(self.CELLS - 1, 1, -1):          # el calor sube y se difunde
                 col[i] = (col[i - 1] + col[i - 2] + col[i - 2]) / 3.0
-            if self.rng.random() < self.sparking * min(k, 1.0):   # chispa en la base
+            if self.rng.random() < self.sparking:           # chispa en la base
                 j = self.rng.randrange(0, 3)
                 col[j] = min(1.0, col[j] + 0.5 + self.rng.random() * 0.5)
+
+    def step(self, dt):
+        self._acc += dt * 30.0 * self.speed
+        while self._acc >= 1.0:
+            self._acc -= 1.0
+            self._sim()
+        k = 1.0 - math.exp(-dt / self.smooth) if self.smooth > 0 else 1.0
+        for col, sh in zip(self.heat, self.shown):
+            for i in range(self.CELLS):
+                sh[i] += (col[i] - sh[i]) * k
 
     def frame(self):
         out = {}
         for rows, cell in zip((BOTTOM1, BOTTOM2, TOP), self.SAMPLE):
             for led, x in rows:
-                c = self.heat[min(self.w - 1, round(x * (self.w - 1)))][cell]
-                out[led] = heat_color(c)
+                out[led] = heat_color(self.shown[min(self.w - 1, round(x * (self.w - 1)))][cell])
         return out
 
 
@@ -114,10 +127,10 @@ def render_music(center, left, right, palette, t, floor=0.04, softness=0.6):
         for led, x in rows:
             wave = 0.88 + 0.12 * math.sin(2 * math.pi * (1.3 * x - 0.25 * t + 0.2 * r))   # ondulacion fluida
             out[led] = tuple(c * a * wave for c in base)
-    for side, level in ((RIGHT, right), (LEFT, left)):
+    for side, level in ((RIGHT, right), (LEFT, left)):         # barras: solo de abajo (h=0) hacia arriba
         lit = level * 14
         for led, h in side:
-            a = max(_clamp(lit - h), floor)
+            a = max(_clamp(lit - h), floor if h == 0 else 0.0)   # sin brillo base salvo el LED de abajo
             out[led] = tuple(c * a for c in _mix(main, accent, h / 13))
     return out
 
