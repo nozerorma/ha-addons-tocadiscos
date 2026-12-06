@@ -641,6 +641,38 @@ class AnyAppTest(unittest.TestCase):
         self.assertEqual(ms.pick_player(states)["entity"], "media_player.b")
 
 
+class BedroomClearTest(unittest.TestCase):
+    def test_clear_sends_black_to_every_led_then_leaves_live_mode(self):
+        sent, offs = [], []
+
+        class Tx:
+            def sendto(self, pkt, addr): sent.append((pkt, addr))
+
+        w.bedroom_clear(Tx(), "192.168.1.143", off=offs.append, sleep=lambda s: None)
+        self.assertEqual(len(sent), 3 * 2)                              # 3 fotogramas negros de 2 paquetes (851 LEDs)
+        self.assertTrue(all(not any(pkt[10:]) for pkt, _ in sent))      # solo ceros
+        self.assertEqual(sum(len(pkt) - 10 for pkt, _ in sent[:2]), 851 * 3)
+        self.assertEqual({a for _, a in sent}, {("192.168.1.143", 4048)})
+        self.assertEqual(offs, ["192.168.1.143"])                        # y despues sale del modo en vivo
+
+    def test_cleanup_runs_even_on_sigterm_exit(self):
+        calls = []
+        w._CLEANUP.append(lambda: calls.append(1))
+        try:
+            import sys as _sys
+            def fake_run(args): raise SystemExit(0)
+            orig = w.run
+            w.run = fake_run
+            try:
+                with self.assertRaises(SystemExit):
+                    w.main(["monitor"])
+            finally:
+                w.run = orig
+        finally:
+            w._CLEANUP.clear()
+        self.assertEqual(calls, [1])
+
+
 class BedroomTest(unittest.TestCase):
     def test_ddp_chunks_split_with_offsets_and_single_push(self):
         data = bytes(bd.N_LEDS * 3)

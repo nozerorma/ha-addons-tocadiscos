@@ -21,6 +21,7 @@ import json
 import math
 import os
 import select
+import signal
 import socket
 import struct
 import sys
@@ -147,6 +148,20 @@ def wled_live_off(host):
     wled_set(host, {"live": False})
 
 
+_CLEANUP = []                                  # acciones a ejecutar al salir (ver main)
+
+
+def bedroom_clear(tx, host, n=851, off=None, sleep=time.sleep):
+    """Deja la tira del dormitorio como estaba: WLED solo redibuja los LEDs de sus segmentos, asi que el ultimo
+    fotograma DDP se queda fijo en los demas. Se envia negro a todos y luego se sale del modo en vivo."""
+    black = bytes(n * 3)
+    for k in range(3):
+        for pkt in ddp_chunks(black, k + 1):
+            tx.sendto(pkt, (host, DDP_PORT))
+        sleep(0.04)
+    (off or wled_live_off)(host)
+
+
 class Gate:
     """Deja enviar solo si una entidad de HA tiene el estado pedido ('entidad=estado').
     Sin spec, siempre abierta. Si HA no responde, cerrada (no se pisa la tira)."""
@@ -256,6 +271,8 @@ def run(args):
         anchor = AnimalsAnchor(HAClient(), vclock, log=lambda m: print(m, flush=True))
         anchor.start()
     bed_gate, bed_fire, bed_live = Gate(args.bedroom_gate), EmberLine(speed=args.fire_speed), False
+    if args.bedroom_host and tx:           # al parar (SIGTERM/Ctrl-C) tambien se deja limpia
+        _CLEANUP.append(lambda: bed_live and bedroom_clear(tx, args.bedroom_host))
     sides, fft, t_anim, next_power = (Smoother(0.05, 0.22), Smoother(0.05, 0.22)), (0,) * 16, 0.0, 0.0
     t0 = last = time.monotonic()
     next_frame, next_print, seq, n, bad, last_pkt = t0, t0 + 1.0, 0, 0, 0, t0
@@ -390,7 +407,7 @@ def run(args):
                     tx.sendto(pkt, (args.bedroom_host, DDP_PORT))
             elif bed_live:                  # dejo de haber fotograma: WLED del dormitorio vuelve a lo suyo
                 bed_live = False
-                wled_live_off(args.bedroom_host)
+                bedroom_clear(tx, args.bedroom_host)
         if now >= next_print:               # resumen cada segundo
             next_print += 1.0
             print(f"t={now - t0:5.1f}s paquetes={n} malos={bad} smooth={smooth:6.1f} "
@@ -443,10 +460,14 @@ def main(argv=None):
     ap.add_argument("--duration", type=float, default=None, help="segundos (por defecto, sin fin)")
     ap.add_argument("--dry-run", action="store_true", help="calcula pero no envia DDP")
     args = ap.parse_args(argv)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))     # el add-on se para con SIGTERM: que corra la limpieza
     try:
         run(args)
     except KeyboardInterrupt:
         pass
+    finally:
+        for f in _CLEANUP:
+            f()
     return 0
 
 
