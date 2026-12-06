@@ -317,7 +317,10 @@ class NowPlaying(threading.Thread):
         except Exception as e:
             self.log(f"now-playing: sin lectura ({type(e).__name__}: {e})")
             session = None
-        if not session and audio:             # reproduce pero sin sesion ni titulo: sin paleta propia -> tono del dia
+        # La app en primer plano manda: si reproduce audio y no es la dueña de la sesion elegida (p. ej. una pausa de
+        # Spotify en segundo plano), se usa su audio aunque no tenga sesion ni titulo.
+        fg_audio = bool(fg and audio == "playing" and (not session or session["package"] != fg))
+        if fg_audio or (not session and audio):  # reproduce pero sin sesion ni titulo: sin paleta propia -> tono del dia
             if self.title or self._palette:
                 self.log(f"reproduciendo en {fg} sin sesion multimedia (sin titulo): tono del dia")
             self.state, self.title, self._palette, self.genres = audio, "", None, []

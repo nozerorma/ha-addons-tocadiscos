@@ -722,6 +722,26 @@ class NoSessionAppTest(unittest.TestCase):
         n.poll()
         self.assertEqual(n.state, "none")
 
+    def test_foreground_audio_beats_a_paused_background_session(self):
+        # Movistar (sin sesion) reproduce en primer plano mientras Spotify esta en pausa en segundo plano
+        text = MOVISTAR.replace("state=PlaybackState {state=NONE(0), position=14802}", "state=PlaybackState {state=PAUSED(2), position=14802}")
+
+        class FakeHA:
+            def adb(self, entity): return text
+            def set_state(self, e, s, a): pass
+
+        n = np_mod.NowPlaying("e", ha=FakeHA(), fetch=lambda u: b'{"metas": []}', log=lambda m: None)
+        n.poll()
+        self.assertEqual((n.state, n.app, n.title), ("playing", "com.movistarplus.androidtv", ""))
+        # si Movistar no reproduce (audio parado), se queda la pausa de Spotify: no hay barra
+        n.ha = type("H", (), {"adb": lambda s, e: text.replace("state:started", "state:stopped"), "set_state": lambda s, e, st, a: None})()
+        n.poll()
+        self.assertEqual((n.state, n.app), ("paused", "com.spotify.tv.android"))
+        # un background que SI reproduce y el primer plano sin audio: gana el que suena
+        n.ha = type("H", (), {"adb": lambda s, e: text.replace("PAUSED(2)", "PLAYING(3)").replace("state:started", "state:stopped"), "set_state": lambda s, e, st, a: None})()
+        n.poll()
+        self.assertEqual((n.state, n.app), ("playing", "com.spotify.tv.android"))
+
     def test_foreground_from_adb_beats_ha(self):
         class FakeHA:
             def adb(self, entity): return MULTI + "\n===FG===\nFG=com.stremio.one\npackage:com.stremio.one uid:10026"
