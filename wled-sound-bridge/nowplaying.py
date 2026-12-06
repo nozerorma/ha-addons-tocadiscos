@@ -19,6 +19,11 @@ import urllib.request
 CINEMETA = "https://v3-cinemeta.strem.io"
 ADB_CMD = "dumpsys media_session | grep -E 'package=|state=PlaybackState|metadata:'"
 EPISODE = re.compile(r"^(?P<name>.+?),\s*S\d+E\d+(?:\s*-.*)?$")
+EPISODE_LIKE = re.compile(r"(S\d+\s*E\d+|T\d+\s*E\d+|\bE\d+\b|temporada|season|episod|cap[i\u00ed]tulo)", re.I)
+BLOCKED = ("com.google.android.bluetooth", "com.google.android.googlequicksearchbox",
+           "com.google.android.apps.tv.launcherx", "com.android.")          # sesiones que no son contenido
+MUSIC_PACKAGES = ("com.spotify.tv.android", "com.spotify.music", "com.google.android.apps.youtube.music",
+                  "deezer.android.tv", "com.amazon.mp3", "com.apple.android.music")
 
 # Paletas por genero: (oscuro, medio, claro). Orden = prioridad cuando hay varios generos.
 GENRE_COLORS = (
@@ -44,9 +49,10 @@ GENRE_COLORS = (
 DEFAULT_COLORS = ((20, 70, 100), (60, 140, 190), (120, 190, 220))   # el cian de siempre
 
 
-def parse_session(text, package="com.stremio.one"):
-    """Devuelve {'package','state','raw'} de la sesion de `package` (o la primera con
-    reproduccion/pausa y metadatos). None si no hay ninguna."""
+def parse_session(text, package="com.stremio.one", prefer=None):
+    """Sesion multimedia a usar. Con `package` concreto, la de esa app (o la primera valida); con ""/"auto",
+    la de `prefer` (app en primer plano) si existe, luego las que estan reproduciendo, ignorando BLOCKED.
+    Devuelve {'package','state','raw'} o None."""
     sessions, cur = [], None
     for line in text.splitlines():
         line = line.strip()
@@ -59,14 +65,21 @@ def parse_session(text, package="com.stremio.one"):
         elif cur is not None and line.startswith("metadata:") and "description=" in line:
             cur["raw"] = line.split("description=", 1)[1]
     ok = [s for s in sessions if s["raw"] and s["state"] in ("playing", "paused", "buffering")]
-    return next((s for s in ok if s["package"] == package), ok[0] if ok else None)
+    if package and package != "auto":
+        return next((s for s in ok if s["package"] == package), ok[0] if ok else None)
+    ok = [s for s in ok if not s["package"].startswith(BLOCKED)]
+    ok.sort(key=lambda s: (s["package"] != prefer, s["state"] != "playing"))     # estable: conserva el orden original
+    return ok[0] if ok else None
 
 
 def clean_title(raw):
-    """'Serie, S03E08 - Capitulo, null' -> ('Serie', True); 'Pelicula, null' -> ('Pelicula', False)."""
+    """'Serie, S03E08 - Capitulo, null' -> ('Serie', True); 'Pelicula, null' -> ('Pelicula', False).
+    Es episodio si el segundo trozo parece de temporada/episodio (S01E02, T1 E3, Temporada...)."""
     parts = [p.strip() for p in raw.split(", ")]
     while parts and parts[-1] in ("null", ""):
         parts.pop()
+    if len(parts) >= 2 and EPISODE_LIKE.search(parts[1]):
+        return parts[0], True
     s = ", ".join(parts)
     m = EPISODE.match(s)
     return (m.group("name"), True) if m else (s, False)
@@ -180,6 +193,12 @@ class HAClient:
     def states(self):
         return self._req("GET", "/states")
 
+    def state(self, entity):
+        return self._req("GET", "/states/" + entity)["state"]
+
+    def attr(self, entity, name):
+        return self._req("GET", "/states/" + entity)["attributes"].get(name)
+
     def call_service(self, domain, service, data):
         return self._req("POST", f"/services/{domain}/{service}", data)
 
@@ -202,19 +221,25 @@ def http_fetch(url):
 class NowPlaying(threading.Thread):
     """Consulta la sesion multimedia (solo si esta activo) y deja titulo, estado y paleta."""
 
-    def __init__(self, entity, package="com.stremio.one", interval=15.0, cache_path=None,
+    def __init__(self, entity, package="", interval=15.0, cache_path=None, foreground=None,
                  ha=None, fetch=http_fetch, publish="sensor.tele_now_playing",
-                 genre_weight=0.7, on_not_playing=None, log=print):
+                 genre_weight=0.7, on_not_playing=None, default=None, log=print):
         super().__init__(daemon=True)
-        self.entity, self.package, self.interval = entity, package, interval
+        self.entity, self.package, self.interval, self.foreground = entity, package, interval, foreground
+        self.is_music, self.app = False, ""
         self.ha, self.fetch, self.publish_entity, self.log = ha or HAClient(), fetch, publish, log
         self.genre_weight, self.on_not_playing = genre_weight, on_not_playing
         self.active, self.wake = threading.Event(), threading.Event()
         self.state, self.title, self.genres = "none", "", []
-        self.palette = list(DEFAULT_COLORS)
+        self._palette, self.default = None, default or (lambda: list(DEFAULT_COLORS))   # None = tono del dia
         self.cache_path, self.cache = cache_path, {}
         self.cache = self._load()
         self._published = self._last_state = None
+
+    @property
+    def palette(self):
+        """Paleta del titulo (genero + poster) o, si no hay datos, la por defecto (tono del dia)."""
+        return list(self._palette) if self._palette else list(self.default())
 
     def set_active(self, on):
         """Activa (consulta enseguida) o desactiva; al desactivar el hilo publica 'none'."""
@@ -254,19 +279,27 @@ class NowPlaying(threading.Thread):
         return entry
 
     def poll(self):
+        prefer = None
+        if self.foreground:                  # app en primer plano del Chromecast: gana si tiene sesion
+            try:
+                prefer = self.ha.attr(self.foreground, "app_id")
+            except Exception:
+                prefer = None
         try:
-            session = parse_session(self.ha.adb(self.entity), self.package)
+            session = parse_session(self.ha.adb(self.entity), self.package, prefer)
         except Exception as e:
             self.log(f"now-playing: sin lectura ({type(e).__name__}: {e})")
             session = None
         if not session:
-            self.state, self.title = "none", ""
+            self.state, self.title, self.is_music, self.app = "none", "", False, ""
         else:
             title, is_ep = clean_title(session["raw"])
+            self.is_music, self.app = session["package"] in MUSIC_PACKAGES, session["package"]
             if title != self.title:
-                entry = self.resolve(title, is_ep)
+                entry = {"poster": None, "genres": []} if self.is_music else self.resolve(title, is_ep)   # canciones: sin Cinemeta
                 self.genres = entry["genres"]
-                self.palette = [tuple(c) for c in final_palette(entry, self.genre_weight)]
+                has = bool(match_genre(entry.get("genres")) or entry.get("poster"))
+                self._palette = [tuple(c) for c in final_palette(entry, self.genre_weight)] if has else None
                 self.log(f"reproduciendo: '{title}' generos {self.genres} paleta {hexs(self.palette)}")
             self.title, self.state = title, "paused" if session["state"] == "paused" else "playing"
         self._after_state()
@@ -287,7 +320,7 @@ class NowPlaying(threading.Thread):
             return
         try:
             self.ha.set_state(self.publish_entity, self.state, {
-                "friendly_name": "Tele reproduciendo", "title": self.title,
+                "friendly_name": "Tele reproduciendo", "title": self.title, "app": self.app,
                 "palette": hexs(self.palette), "genres": self.genres})
             self._published = snap
         except Exception as e:

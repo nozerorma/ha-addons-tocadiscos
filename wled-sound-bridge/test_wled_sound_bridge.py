@@ -5,10 +5,12 @@ import struct
 import unittest
 
 import animals as an
+import bedroom as bd
 import videotl as vt
 import modes as md
 import musicsrc as ms
 import nowplaying as np_mod
+import tone as tn
 import wled_sound_bridge as w
 
 
@@ -504,6 +506,174 @@ class TrackTest(unittest.TestCase):
         self.assertIs(a.event, first)                                # misma pista: sin evento nuevo
         a.poll(3.0)
         self.assertEqual(a.event["key"], "pigs")
+
+TELE_PRESETS = {
+    "8": {"n": "Dusk", "seg": [{"col": [[255, 234, 159], [181, 73, 122], [242, 129, 123]]}]},
+    "9": {"n": "Night", "seg": [{"col": [[164, 228, 246], [22, 25, 46], [14, 16, 29]]}]},
+    "10": {"n": "Otro", "seg": [{"col": [[1, 2, 3], [4, 5, 6], [7, 8, 9]]}]},
+}
+
+
+class ToneTest(unittest.TestCase):
+    class FakeHA:
+        def __init__(self, phase): self.phase, self.published = phase, []
+        def state(self, e): return self.phase
+        def set_state(self, e, s, a): self.published.append((e, s, a))
+
+    def make(self, phase, presets=TELE_PRESETS):
+        ha = self.FakeHA(phase)
+        return ha, tn.PhaseTone(ha, "h", fetch=lambda host, cache: presets, log=lambda m: None)
+
+    def test_preset_colors_and_palette_order(self):
+        self.assertEqual(tn.preset_colors(TELE_PRESETS, "Dusk")[0], (255, 234, 159))
+        self.assertIsNone(tn.preset_colors(TELE_PRESETS, "Day"))
+        pal = tn.tone_palette(tn.preset_colors(TELE_PRESETS, "Dusk"))
+        lum = [sum(c) for c in pal]
+        self.assertEqual(lum, sorted(lum))                          # oscuro -> claro
+        self.assertEqual(pal[-1], (255, 234, 159))                  # la crema es lo mas claro
+        night = tn.tone_palette(tn.preset_colors(TELE_PRESETS, "Night"))
+        self.assertTrue(all(max(c) >= 0.35 * 255 - 1 for c in night))   # el azul casi negro se levanta
+        self.assertNotEqual(night[0], night[1])                          # y el color medio no se pierde
+        self.assertGreater(sum(night[1]), sum(night[0]) + 100)
+
+    def test_refresh_uses_phase_preset_and_publishes_once(self):
+        ha, t = self.make("dusk")
+        t.refresh(0.0)
+        self.assertEqual(t.phase, "dusk")
+        self.assertEqual(t.palette()[-1], (255, 234, 159))
+        self.assertEqual(ha.published[-1][2]["colores"][0], [255, 234, 159])   # colores en el orden del preset
+        t.refresh(1.0)
+        self.assertEqual(len(ha.published), 1)                       # sin cambios no republica
+        ha.phase = "night"
+        t.refresh(2.0)
+        self.assertEqual(t.palette()[-1], (164, 228, 246))
+
+    def test_missing_preset_falls_back_to_night_and_errors_keep_last(self):
+        ha, t = self.make("day")                                     # no existe el preset Day
+        t.refresh(0.0)
+        self.assertEqual(t.palette()[-1], (164, 228, 246))
+        before = t.palette()
+        ha.state = lambda e: (_ for _ in ()).throw(OSError("HA caido"))
+        t.refresh(1.0)
+        self.assertEqual(t.palette(), before)
+
+    def test_no_data_uses_the_day_tone_not_fixed_cyan(self):
+        tone_pal = [(10, 20, 30), (40, 50, 60), (70, 80, 90)]
+        n = np_mod.NowPlaying("e", ha=None, fetch=lambda u: b'{"metas": []}', default=lambda: tone_pal, log=lambda m: None)
+        self.assertEqual(n.palette, tone_pal)                        # sin titulo
+        n.resolve("Algo sin datos", False)
+        n._palette = None                                            # el titulo no trajo genero ni poster
+        self.assertEqual(n.palette, tone_pal)
+        n._palette = [(1, 1, 1)] * 3                                 # con paleta del titulo, esa manda
+        self.assertEqual(n.palette, [(1, 1, 1)] * 3)
+        src = ms.MusicSource(ha=None, default=lambda: tone_pal, log=lambda m: None)
+        self.assertEqual(src.palette, tone_pal)                      # cancion sin caratula
+
+MULTI = """package=com.google.android.bluetooth
+      state=PlaybackState {state=PLAYING(3), position=0}
+      metadata: size=3, description=Audio, null, null
+      package=com.stremio.one
+      state=PlaybackState {state=PAUSED(2), position=100}
+      metadata: size=3, description=Dune, null, null
+      package=com.movistar.plus
+      state=PlaybackState {state=PLAYING(3), position=5}
+      metadata: size=3, description=La Casa de Papel, T2 E4 - El plan, null
+      package=com.spotify.tv.android
+      state=PlaybackState {state=PLAYING(3), position=9}
+      metadata: size=3, description=Pigs on the Wing (Part 1), Pink Floyd, null"""
+
+
+class AnyAppTest(unittest.TestCase):
+    def test_auto_selection_prefers_foreground_then_playing_and_skips_system(self):
+        s = np_mod.parse_session(MULTI, "", None)
+        self.assertEqual(s["package"], "com.movistar.plus")          # reproduciendo y no bloqueada (el Bluetooth no cuenta)
+        s = np_mod.parse_session(MULTI, "", "com.stremio.one")
+        self.assertEqual(s["package"], "com.stremio.one")            # la app en primer plano gana, aunque este en pausa
+        s = np_mod.parse_session(MULTI, "", "com.spotify.tv.android")
+        self.assertEqual(s["package"], "com.spotify.tv.android")
+        self.assertEqual(np_mod.parse_session(MULTI, "com.stremio.one")["package"], "com.stremio.one")   # paquete concreto, como antes
+        self.assertIsNone(np_mod.parse_session("package=com.google.android.bluetooth\n      state=PlaybackState {state=PLAYING(3)}\n"
+                                               "      metadata: size=1, description=x, null", "", None))
+
+    def test_clean_title_other_apps(self):
+        self.assertEqual(np_mod.clean_title("La Casa de Papel, T2 E4 - El plan, null"), ("La Casa de Papel", True))
+        self.assertEqual(np_mod.clean_title("Dark, Temporada 3 - Episodio 2, null"), ("Dark", True))
+        self.assertEqual(np_mod.clean_title("Dune, null, null"), ("Dune", False))
+        self.assertEqual(np_mod.clean_title("Lock, Stock and Two Smoking Barrels, null"), ("Lock, Stock and Two Smoking Barrels", False))
+
+    def test_music_app_skips_cinemeta_and_flags_music(self):
+        class FakeHA:
+            seen = []
+            def adb(self, entity): return MULTI
+            def attr(self, entity, name): return "com.spotify.tv.android"
+            def set_state(self, e, s, a): FakeHA.seen.append((s, a))
+
+        def no_net(url): raise AssertionError("las canciones no se buscan en Cinemeta")
+        n = np_mod.NowPlaying("e", ha=FakeHA(), fetch=no_net, foreground="media_player.x", log=lambda m: None)
+        n.poll()
+        self.assertTrue(n.is_music)
+        self.assertEqual((n.state, n.title, n.app), ("playing", "Pigs on the Wing (Part 1), Pink Floyd", "com.spotify.tv.android"))
+        self.assertEqual(FakeHA.seen[-1][1]["app"], "com.spotify.tv.android")
+
+    def test_video_app_still_uses_cinemeta(self):
+        calls = []
+
+        class FakeHA:
+            def adb(self, entity): return MULTI
+            def attr(self, entity, name): return "com.movistar.plus"
+            def set_state(self, e, s, a): pass
+
+        def fake(url):
+            calls.append(url)
+            return json.dumps({"metas": []}).encode()
+        n = np_mod.NowPlaying("e", ha=FakeHA(), fetch=fake, foreground="media_player.x", log=lambda m: None)
+        n.poll()
+        self.assertFalse(n.is_music)
+        self.assertTrue(any("catalog/series" in c for c in calls))     # episodio -> serie primero
+
+    def test_pick_player_prefers_most_recent(self):
+        states = [{"entity_id": "media_player.a", "state": "playing", "last_changed": "2026-12-06T10:00:00",
+                   "attributes": {"media_title": "A", "entity_picture": "/x"}},
+                  {"entity_id": "media_player.b", "state": "playing", "last_changed": "2026-12-06T12:00:00",
+                   "attributes": {"media_title": "B", "entity_picture": "/y"}}]
+        self.assertEqual(ms.pick_player(states)["entity"], "media_player.b")
+
+
+class BedroomTest(unittest.TestCase):
+    def test_ddp_chunks_split_with_offsets_and_single_push(self):
+        data = bytes(bd.N_LEDS * 3)
+        ch = bd.ddp_chunks(data, 3)
+        self.assertEqual([len(c) - 10 for c in ch], [1440, 1113])
+        self.assertEqual([c[0] for c in ch], [0x40, 0x41])            # push solo en el ultimo
+        self.assertEqual([int.from_bytes(c[4:8], "big") for c in ch], [0, 1440])
+        self.assertEqual(len(bd.ddp_chunks(bytes(360), 1)), 1)        # la tele cabe en un paquete
+
+    def test_music_line_fills_from_led0(self):
+        pal = [(0, 0, 0), (200, 40, 30), (250, 160, 120)]
+        f = bd.music_line(0.5, 0.0, pal, 0.0)
+        self.assertEqual(len(f), bd.N_LEDS * 3)
+        half = len(f) // 2
+        self.assertGreater(sum(f[:half]), 20 * sum(f[half:]))          # lleno por delante, apagado por detras
+        self.assertLess(sum(bd.music_line(0.1, 0.0, pal, 0.0)), sum(bd.music_line(0.9, 0.0, pal, 0.0)))
+
+    def test_embers_are_warm_dim_and_slow(self):
+        e = bd.EmberLine(seed=1)
+        for _ in range(120):
+            e.step(1 / 30)
+        f = e.frame()
+        self.assertEqual(len(f), bd.N_LEDS * 3)
+        reds = sum(f[0::3]); greens = sum(f[1::3]); blues = sum(f[2::3])
+        self.assertTrue(reds > greens > blues)                         # tono de brasa
+        before = e.frame()
+        e.step(1 / 30)
+        diff = sum(abs(a - b) for a, b in zip(before, e.frame())) / len(before)
+        self.assertLess(diff, 3.0)                                     # de un fotograma al siguiente casi no cambia
+
+    def test_palette_from_frame(self):
+        pal = bd.palette_from_frame(bytes([200, 100, 50] * 20))
+        self.assertEqual(pal[1], (200, 100, 50))
+        self.assertTrue(sum(pal[0]) < sum(pal[1]) < sum(pal[2]))
+        self.assertEqual(len(bd.palette_from_frame(bytes(30))), 3)     # fotograma negro: paleta de reserva
 
 
 if __name__ == "__main__":

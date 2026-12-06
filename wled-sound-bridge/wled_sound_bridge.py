@@ -28,6 +28,7 @@ import time
 import unicodedata
 import urllib.request
 
+from bedroom import EmberLine, ddp_chunks, music_line, palette_from_frame
 from animals import Timeline, build_timeline, fetch_presets
 from modes import Bands, Fire, Smoother, render_music, to_frame
 from nowplaying import HAClient
@@ -221,18 +222,25 @@ def run(args):
     lvl = Level(args.attack, args.decay, floor_peak=args.min_peak, curve=args.curve,
                 peak_decay=args.peak_decay, boost=args.boost)
     gate, was_open = Gate(args.gate), None
+    tone = None                             # tono del dia: color por defecto sin paleta de titulo/caratula
+    if args.phase_entity:
+        from tone import PhaseTone
+        tone = PhaseTone(HAClient(), args.host, args.tone_cache, phase_entity=args.phase_entity,
+                         log=lambda m: print(m, flush=True))
+        tone.start()
+    default_pal = tone.palette if tone else (lambda: list(COLORS))
     np = None                               # titulo -> paleta (opcional)
     if args.now_playing:
         from nowplaying import NowPlaying
-        np = NowPlaying(args.now_playing, args.np_package, args.np_interval, args.cache,
-                        genre_weight=args.genre_weight, log=lambda m: print(m, flush=True),
+        np = NowPlaying(args.now_playing, args.np_package, args.np_interval, args.cache, foreground=args.np_foreground,
+                        genre_weight=args.genre_weight, default=default_pal, log=lambda m: print(m, flush=True),
                         on_not_playing=None if args.dry_run else (lambda: wled_live_off(args.host)))
         np.start()
     modes_sel, mode, powered = ModeSelect(args.mode_entity), "auto", True
     fire, music = Fire(speed=args.fire_speed), None
     if args.mode_entity:
         from musicsrc import MusicSource
-        music = MusicSource(log=lambda m: print(m, flush=True))
+        music = MusicSource(default=default_pal, log=lambda m: print(m, flush=True))
         music.start()
     fast = Level(0.05, 0.25, floor_peak=args.min_peak, curve=args.curve, peak_decay=args.peak_decay, boost=args.boost)
     center, bands = Smoother(0.35, 1.5), Bands()
@@ -241,10 +249,11 @@ def run(args):
     if args.mode_entity:
         anchor = AnimalsAnchor(HAClient(), vclock, log=lambda m: print(m, flush=True))
         anchor.start()
+    bed_gate, bed_fire, bed_live = Gate(args.bedroom_gate), EmberLine(speed=args.fire_speed), False
     sides, fft, t_anim, next_power = (Smoother(0.05, 0.22), Smoother(0.05, 0.22)), (0,) * 16, 0.0, 0.0
     t0 = last = time.monotonic()
     next_frame, next_print, seq, n, bad, last_pkt = t0, t0 + 1.0, 0, 0, 0, t0
-    smooth = 0.0                            # ultimo volumen suavizado recibido
+    smooth, music_on = 0.0, False           # ultimo volumen suavizado recibido; si la fuente de musica esta activa
     while args.duration is None or time.monotonic() - t0 < args.duration:
         ready, _, _ = select.select([rx], [], [], max(0.0, next_frame - time.monotonic()))
         if ready:
@@ -266,6 +275,10 @@ def run(args):
         silent = now - last_pkt > 2.0       # el ESP32 dejo de emitir
         value = lvl.update(0.0 if silent else smooth, dt)
         t_anim += dt
+        vol = fast.update(0.0 if silent else smooth, dt)
+        left, right = bands.update(fft, vol, dt)
+        cen, sl, sr = center.update(value, dt), sides[0].update(left, dt), sides[1].update(right, dt)
+        b_pal = None                        # paleta con la que tambien pinta el dormitorio (si procede)
         new_mode = modes_sel.current(now)
         if new_mode != mode:                # cambio de modo desde HA
             print(f"modo: {mode} -> {new_mode}", flush=True)
@@ -292,8 +305,6 @@ def run(args):
                 except Exception as e:
                     timeline = None
                     print(f"animals: no pude cargar la playlist ({type(e).__name__}: {e})", flush=True)
-            if music:
-                music.set_active(mode == "musica")
             if anchor:
                 (anchor.active.set if mode == "animals" else anchor.active.clear)()
             if mode == "auto" and tx:
@@ -306,6 +317,11 @@ def run(args):
                 np.set_active(is_open)
             if not is_open and tx and mode == "auto":
                 wled_live_off(args.host)
+        if music:                           # carátulas: en Musica, o en Automatico si la tele reproduce musica
+            want = mode == "musica" or (mode == "auto" and is_open and bool(np and np.is_music))
+            if want != music_on:
+                music_on = want
+                music.set_active(want)
         if mode != "auto" and not powered and tx and now >= next_power:   # enciende la tira al entrar en el modo
             powered = wled_set(args.host, {"on": True, "bri": args.fire_bri if mode == "hoguera"
                                            else args.animals_bri if mode == "animals" else args.music_bri})
@@ -314,6 +330,7 @@ def run(args):
         if args.mode == "render":
             if mode == "hoguera":
                 fire.step(dt)
+                bed_fire.step(dt)
                 frame = to_frame(fire.frame())
             elif mode == "animals" and vtl:
                 ev = anchor.event if anchor else None
@@ -327,13 +344,13 @@ def run(args):
                         mode = "auto"
                     vtl = None
                 else:
-                    frame = to_frame(vtl.frame(vt))
+                    vf = vtl.frame(vt)
+                    frame = to_frame(vf)
+                    b_pal = palette_from_frame(frame)
             elif mode in ("musica", "animals"):
-                vol = fast.update(0.0 if silent else smooth, dt)
-                left, right = bands.update(fft, vol, dt)
                 pal = None
                 if mode == "musica":                        # el micro mueve las barras; HA solo da el color
-                    pal = music.palette if music else COLORS
+                    pal = music.palette if music else default_pal()
                 elif mode == "animals" and timeline:
                     if timeline.done(now - t_mode):         # termino el disco: de vuelta a Automatico
                         if animals_finish(args, modes_sel, tx, now):
@@ -343,14 +360,29 @@ def run(args):
                         c1, c2, c3 = timeline.palette_at(now - t_mode)
                         pal = [c3, c1, c2]                  # render_music usa [1] como principal y [2] como acento
                 if pal:
-                    frame = to_frame(render_music(center.update(value, dt), sides[0].update(left, dt),
-                                                  sides[1].update(right, dt), pal, t_anim))
+                    frame = to_frame(render_music(cen, sl, sr, pal, t_anim))
+                    b_pal = pal
             elif is_open and (np is None or np.state == "playing") and not silent:
-                frame = render(value, args.softness, args.floor, np.palette if np else COLORS)
+                pal = music.palette if (np and np.is_music and music and music.playing) else (np.palette if np else default_pal())
+                frame = render(value, args.softness, args.floor, pal)
         if frame:
             seq += 1
             if tx:
                 tx.sendto(ddp_packet(frame, seq), (args.host, DDP_PORT))
+        if args.bedroom_host and tx and args.mode == "render":          # dormitorio: solo en los modos Hoguera/Musica/Animals
+            bframe = None
+            if bed_gate.open(now) and mode in ("hoguera", "musica", "animals"):
+                if mode == "hoguera":
+                    bframe = bed_fire.frame()
+                elif b_pal:
+                    bframe = music_line(cen, sl, b_pal, t_anim)
+            if bframe:
+                bed_live = True
+                for pkt in ddp_chunks(bframe, seq):
+                    tx.sendto(pkt, (args.bedroom_host, DDP_PORT))
+            elif bed_live:                  # dejo de haber fotograma: WLED del dormitorio vuelve a lo suyo
+                bed_live = False
+                wled_live_off(args.bedroom_host)
         if now >= next_print:               # resumen cada segundo
             next_print += 1.0
             print(f"t={now - t0:5.1f}s paquetes={n} malos={bad} smooth={smooth:6.1f} "
@@ -375,7 +407,7 @@ def main(argv=None):
     ap.add_argument("--genre-weight", type=float, default=0.7, help="peso del genero frente al poster, 0-1")
     ap.add_argument("--gate", default="", help="'entidad=estado' de HA; solo envia si coincide")
     ap.add_argument("--now-playing", default="", help="media_player ADB de HA para leer titulo/estado ('' = apagado)")
-    ap.add_argument("--np-package", default="com.stremio.one", help="app cuya sesion multimedia se lee")
+    ap.add_argument("--np-package", default="", help="app cuya sesion multimedia se lee ('' = cualquiera, primero la app en primer plano)")
     ap.add_argument("--np-interval", type=float, default=15.0, help="segundos entre consultas")
     ap.add_argument("--cache", default="", help="fichero JSON de cache de paletas")
     ap.add_argument("--mode-entity", default="", help="input_select de HA con el modo (Automatico/Hoguera/Musica)")
@@ -389,6 +421,11 @@ def main(argv=None):
     ap.add_argument("--video-gamma", type=float, default=0.6, help="<1 levanta los oscuros del ambilight del video")
     ap.add_argument("--vinyl-lag", type=float, default=12.0, help="s que tarda Vinyl Listener en identificar la pista")
     ap.add_argument("--animals-bri", type=int, default=60, help="brillo de WLED al entrar en Animals")
+    ap.add_argument("--bedroom-host", default="", help="WLED del dormitorio para seguir Hoguera/Musica/Animals por DDP ('' = no)")
+    ap.add_argument("--bedroom-gate", default="light.animals=on", help="'entidad=estado' de HA: solo sigue si coincide")
+    ap.add_argument("--np-foreground", default="", help="media_player del Chromecast cuya app_id indica la app en primer plano")
+    ap.add_argument("--phase-entity", default="sensor.fase_solar", help="fase solar de HA: elige el tono del dia ('' = cian fijo)")
+    ap.add_argument("--tone-cache", default="", help="cache de presets.json de la tira de la tele")
     ap.add_argument("--fire-speed", type=float, default=0.4, help="velocidad de la hoguera (1 = rapida, 0.4 = lenta)")
     ap.add_argument("--fire-bri", type=int, default=30, help="brillo de WLED al entrar en hoguera")
     ap.add_argument("--music-bri", type=int, default=30, help="brillo de WLED al entrar en musica")
