@@ -1,7 +1,7 @@
 # Local Home Assistant add-on: turns the sound-sync packets of the WLED ESP32 mic into a
 # symmetric perimeter bar on the TV strip (DDP). Only sends while the gate entity (input_boolean.tele_viendo) is on.
 name: WLED sound bridge (tele)
-version: "0.6.0"
+version: "0.6.1"
 slug: wled_sound_bridge
 description: Symmetric audio bar for the TV WLED strip (ESP32 mic), coloured from the title being played; fire, music and Animals modes.
 arch:

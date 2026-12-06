@@ -675,6 +675,63 @@ class BedroomTest(unittest.TestCase):
         self.assertTrue(sum(pal[0]) < sum(pal[1]) < sum(pal[2]))
         self.assertEqual(len(bd.palette_from_frame(bytes(30))), 3)     # fotograma negro: paleta de reserva
 
+MOVISTAR = """package=com.google.android.bluetooth
+      state=PlaybackState {state=ERROR(7), position=0, error=Audio por Bluetooth desconectado}
+      metadata: null
+      package=com.spotify.tv.android
+      state=PlaybackState {state=NONE(0), position=14802}
+      metadata: size=24, description=EL TIEMPO QUE TU ME DAS, Hard GZ, Dualy, null
+===FG===
+FG=com.movistarplus.androidtv
+package:com.movistarplus.androidtv uid:10140
+u/pid:1000/663 state:idle
+u/pid:10046/31069 state:idle
+u/pid:10140/20719 state:stopped
+u/pid:10140/20719 state:stopped
+u/pid:10140/20719 state:started"""
+
+
+class NoSessionAppTest(unittest.TestCase):
+    def test_parse_audio_real_output(self):
+        self.assertEqual(np_mod.parse_audio(MOVISTAR), ("com.movistarplus.androidtv", "playing"))
+        self.assertEqual(np_mod.parse_audio(MOVISTAR.replace("state:started", "state:paused"))[1], "paused")
+        self.assertEqual(np_mod.parse_audio(MOVISTAR.replace("state:started", "state:stopped"))[1], None)
+        self.assertEqual(np_mod.parse_audio("sin nada"), (None, None))
+        no_uid = MOVISTAR.replace("package:com.movistarplus.androidtv uid:10140\n", "")
+        self.assertEqual(np_mod.parse_audio(no_uid)[1], None)           # sin uid no se puede asegurar nada
+
+    def test_playing_without_session_uses_day_tone_and_ignores_unrelated_sessions(self):
+        tone_pal = [(1, 2, 3), (4, 5, 6), (7, 8, 9)]
+        pub = []
+
+        class FakeHA:
+            def adb(self, entity): return MOVISTAR
+            def set_state(self, e, s, a): pub.append((s, a))
+
+        n = np_mod.NowPlaying("e", ha=FakeHA(), fetch=lambda u: (_ for _ in ()).throw(AssertionError("sin titulo no hay busqueda")),
+                              default=lambda: tone_pal, log=lambda m: None)
+        n.poll()
+        # la sesion de Spotify esta en NONE (no cuenta) y Movistar no tiene sesion pero si audio -> reproduciendo
+        self.assertEqual((n.state, n.title, n.app, n.is_music), ("playing", "", "com.movistarplus.androidtv", False))
+        self.assertEqual(n.palette, tone_pal)
+        self.assertEqual(pub[-1][0], "playing")
+        n.ha = type("H", (), {"adb": lambda s, e: MOVISTAR.replace("state:started", "state:paused"), "set_state": lambda s, e, st, a: pub.append((st, a))})()
+        n.poll()
+        self.assertEqual(n.state, "paused")                              # en pausa vuelve al modo general
+        n.ha = type("H", (), {"adb": lambda s, e: MOVISTAR.replace("state:started", "state:stopped"), "set_state": lambda s, e, st, a: pub.append((st, a))})()
+        n.poll()
+        self.assertEqual(n.state, "none")
+
+    def test_foreground_from_adb_beats_ha(self):
+        class FakeHA:
+            def adb(self, entity): return MULTI + "\n===FG===\nFG=com.stremio.one\npackage:com.stremio.one uid:10026"
+            def attr(self, entity, name): return "com.spotify.tv.android"       # HA desfasada
+            def set_state(self, e, s, a): pass
+
+        n = np_mod.NowPlaying("e", ha=FakeHA(), fetch=lambda u: b'{"metas": []}', foreground="media_player.x", log=lambda m: None)
+        n.poll()
+        self.assertEqual((n.app, n.state), ("com.stremio.one", "paused"))   # gana la app en primer plano segun ADB
+
 
 if __name__ == "__main__":
     unittest.main()

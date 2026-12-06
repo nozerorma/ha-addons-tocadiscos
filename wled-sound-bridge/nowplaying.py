@@ -17,7 +17,11 @@ import urllib.parse
 import urllib.request
 
 CINEMETA = "https://v3-cinemeta.strem.io"
-ADB_CMD = "dumpsys media_session | grep -E 'package=|state=PlaybackState|metadata:'"
+# Sesiones multimedia + app en primer plano + su uid + estado de las pistas de audio (para apps sin sesion, p. ej. Movistar)
+ADB_CMD = ("dumpsys media_session | grep -E 'package=|state=PlaybackState|metadata:'; echo ===FG===; "
+           "FG=$(dumpsys activity activities | grep topResumedActivity | head -1 | sed -E 's/.* u0 ([^/ ]+)\\/.*/\\1/'); echo FG=$FG; "
+           "pm list packages -U $FG | head -3; "
+           "dumpsys audio | grep -o -E 'u/pid:[0-9]+/[0-9]+ state:[a-z]+'")
 EPISODE = re.compile(r"^(?P<name>.+?),\s*S\d+E\d+(?:\s*-.*)?$")
 EPISODE_LIKE = re.compile(r"(S\d+\s*E\d+|T\d+\s*E\d+|\bE\d+\b|temporada|season|episod|cap[i\u00ed]tulo)", re.I)
 BLOCKED = ("com.google.android.bluetooth", "com.google.android.googlequicksearchbox",
@@ -70,6 +74,23 @@ def parse_session(text, package="com.stremio.one", prefer=None):
     ok = [s for s in ok if not s["package"].startswith(BLOCKED)]
     ok.sort(key=lambda s: (s["package"] != prefer, s["state"] != "playing"))     # estable: conserva el orden original
     return ok[0] if ok else None
+
+
+def parse_audio(text):
+    """(app en primer plano, 'playing'|'paused'|None) a partir de la salida de ADB_CMD: la app tiene una pista de audio
+    en 'started' (reproduce) o 'paused'. Sirve para apps que no publican sesion multimedia."""
+    fg = uid = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("FG=") and len(line) > 3:
+            fg = line[3:]
+        m = re.match(r"package:(\S+)\s+uid:(\d+)", line)
+        if m and m.group(1) == fg:
+            uid = m.group(2)
+    if not fg:
+        return None, None
+    states = set(re.findall(r"u/pid:%s/\d+ state:([a-z]+)" % re.escape(uid), text)) if uid else set()
+    return fg, ("playing" if "started" in states else "paused" if "paused" in states else None)
 
 
 def clean_title(raw):
@@ -279,18 +300,29 @@ class NowPlaying(threading.Thread):
         return entry
 
     def poll(self):
-        prefer = None
-        if self.foreground:                  # app en primer plano del Chromecast: gana si tiene sesion
+        text = ""
+        try:
+            text = self.ha.adb(self.entity)
+        except Exception as e:
+            self.log(f"now-playing: sin lectura ({type(e).__name__}: {e})")
+        fg, audio = parse_audio(text)         # app en primer plano segun ADB (fiable) y su audio
+        prefer = fg
+        if not prefer and self.foreground:    # respaldo: la que diga HA (puede estar desfasada)
             try:
                 prefer = self.ha.attr(self.foreground, "app_id")
             except Exception:
                 prefer = None
         try:
-            session = parse_session(self.ha.adb(self.entity), self.package, prefer)
+            session = parse_session(text, self.package, prefer)
         except Exception as e:
             self.log(f"now-playing: sin lectura ({type(e).__name__}: {e})")
             session = None
-        if not session:
+        if not session and audio:             # reproduce pero sin sesion ni titulo: sin paleta propia -> tono del dia
+            if self.title or self._palette:
+                self.log(f"reproduciendo en {fg} sin sesion multimedia (sin titulo): tono del dia")
+            self.state, self.title, self._palette, self.genres = audio, "", None, []
+            self.is_music, self.app = False, fg
+        elif not session:
             self.state, self.title, self.is_music, self.app = "none", "", False, ""
         else:
             title, is_ep = clean_title(session["raw"])
