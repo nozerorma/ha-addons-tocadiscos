@@ -972,7 +972,7 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual((a.busy, a.ok), (False, True))
 
     def test_mode_select_new_overrides(self):
-        for state, mode in (("Encendida", "encendida"), ("Apagada", "apagada")):
+        for state, mode in (("Encendida", "encendida"), ("Apagada", "apagada"), ("Fútbol", "futbol"), ("Futbol", "futbol")):
             self.assertEqual(w.ModeSelect("e", fetch=lambda e, s=state: s).current(0.0), mode)
 
 

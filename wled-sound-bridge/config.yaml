@@ -1,7 +1,7 @@
 # Local Home Assistant add-on: turns the sound-sync packets of the WLED ESP32 mic into a
 # symmetric perimeter bar on the TV strip (DDP). Autopilot: strip off when nothing plays anywhere; TV bar, music/vinyl mode or general tone otherwise.
 name: WLED sound bridge (tele)
-version: "0.8.2"
+version: "0.9.0"
 slug: wled_sound_bridge
 description: Symmetric audio bar for the TV WLED strip (ESP32 mic), coloured from the title being played; fire, music and Animals modes.
 arch:
@@ -39,7 +39,7 @@ options:
   video_gamma: 0.6
   vinyl_lag: 12.0
   football_calendars: calendar.real_madrid        # match in progress + a football app playing -> green tone; empty = off
-  football_boolean: input_boolean.tele_futbol     # manual 'watching football'; empty = off
+  football_boolean: ""                            # deprecated: use the Futbol option of tele_modo; empty = off
   football_apps: com.movistarplus.androidtv,com.dazn
   phase_entity: sensor.fase_solar          # default colour = tone of the current phase preset (Dusk/Night); empty = fixed cyan
   now_playing: media_player.chromecast_adb   # androidtv ADB entity; empty = fixed cyan palette

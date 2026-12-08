@@ -213,7 +213,8 @@ class ModeSelect:
             try:
                 s = unicodedata.normalize("NFKD", self.fetch(self.entity)).encode("ascii", "ignore").decode().lower()
                 self._mode = ("hoguera" if s.startswith("hogu") else "musica" if s.startswith("mus")
-                              else "animals" if s.startswith("anim") else "encendida" if s.startswith("enc")
+                              else "animals" if s.startswith("anim") else "futbol" if s.startswith("fut")
+                              else "encendida" if s.startswith("enc")
                               else "apagada" if s.startswith("apag") else "auto")
             except Exception:
                 self._mode = "auto"
@@ -294,7 +295,7 @@ def run(args):
         tone.start()
     default_pal = tone.palette if tone else (lambda: list(COLORS))
     fb, fb_apps = None, tuple(a for a in args.football_apps.split(",") if a) or DEFAULT_APPS
-    if args.football_calendars or args.football_boolean:          # tono de futbol (a mano o por calendario)
+    if args.football_calendars or args.football_boolean or args.mode_entity:   # paleta de futbol: modo Futbol o calendario
         fb = FootballWatcher(HAClient(), [c for c in args.football_calendars.split(",") if c], args.football_boolean,
                              host=args.host, cache_path=args.tone_cache, log=lambda m: print(m, flush=True))
         fb.start()
@@ -414,7 +415,7 @@ def run(args):
             elif tx and eff == "tv" == applied and now >= next_bri:      # el brillo solar cambia con las horas
                 next_bri = now + 60.0
                 wled_set(args.host, {"on": True, "bri": solar_bri(ha_client)})
-        if mode in ("hoguera", "musica", "animals") and not powered and tx and now >= next_power:   # enciende la tira al entrar en el modo
+        if mode in ("hoguera", "musica", "animals", "futbol") and not powered and tx and now >= next_power:   # enciende la tira al entrar en el modo
             powered = wled_set(args.host, {"on": True, "bri": args.fire_bri if mode == "hoguera"
                                            else args.animals_bri if mode == "animals" else args.music_bri})
             next_power = now + 5.0          # si WLED no responde (sin corriente), reintenta
@@ -454,6 +455,8 @@ def run(args):
                 if pal:
                     frame = to_frame(render_music(cen, sl, sr, pal, t_anim))
                     b_pal = pal
+            elif mode == "futbol":                      # modo Futbol: la barra de la tele con los verdes, a mano
+                frame = render(value, args.softness, args.floor, fb.palette() if fb else default_pal())
             elif eff == "musica":                       # suena musica o vinilo: barras y filas con la caratula
                 frame = to_frame(render_music(cen, sl, sr, music.palette, t_anim))
             elif is_open and (np is None or np.state == "playing") and not silent:
@@ -521,7 +524,7 @@ def main(argv=None):
     ap.add_argument("--bedroom-gate", default="light.animals=on", help="'entidad=estado' de HA: solo sigue si coincide")
     ap.add_argument("--np-foreground", default="", help="media_player del Chromecast cuya app_id indica la app en primer plano")
     ap.add_argument("--football-calendars", default="", help="calendarios de HA con los partidos ('a,b'); '' = sin calendario")
-    ap.add_argument("--football-boolean", default="", help="input_boolean de HA 'estoy viendo futbol' ('' = sin interruptor)")
+    ap.add_argument("--football-boolean", default="", help="(en desuso: usa el modo Futbol de tele_modo) input_boolean 'estoy viendo futbol'")
     ap.add_argument("--football-apps", default=",".join(DEFAULT_APPS), help="apps que cuentan como futbol con el calendario")
     ap.add_argument("--phase-entity", default="sensor.fase_solar", help="fase solar de HA: elige el tono del dia ('' = cian fijo)")
     ap.add_argument("--tone-cache", default="", help="cache de presets.json de la tira de la tele")
