@@ -399,7 +399,8 @@ def run(args):
         eff = None                          # piloto automatico: apagada / general / tele / musica
         if mode in ("auto", "encendida", "apagada"):
             tv = np.state if (np and is_open) else "none"
-            eff = pilot.update(now, mode, tv, bool(music and music.playing), bool(music and music.vinyl))
+            day = bool(args.night_only and tone and tone.phase in ("dawn", "day"))      # 'Led de tele solo de noche'
+            eff = pilot.update(now, mode, tv, bool(music and music.playing), bool(music and music.vinyl), day)
             if applier.ok is not None and not applier.busy:              # resultado de la ultima orden a WLED
                 if applier.ok:
                     applied = pending
@@ -524,6 +525,7 @@ def main(argv=None):
     ap.add_argument("--football-apps", default=",".join(DEFAULT_APPS), help="apps que cuentan como futbol con el calendario")
     ap.add_argument("--phase-entity", default="sensor.fase_solar", help="fase solar de HA: elige el tono del dia ('' = cian fijo)")
     ap.add_argument("--tone-cache", default="", help="cache de presets.json de la tira de la tele")
+    ap.add_argument("--night-only", type=int, default=1, help="1 = en Automatico la tira de la tele solo se enciende de noche (dawn y day = apagada)")
     ap.add_argument("--off-grace", type=float, default=120.0, help="s con todo parado antes de apagar la tira de la tele")
     ap.add_argument("--fire-speed", type=float, default=0.4, help="velocidad de la hoguera (1 = rapida, 0.4 = lenta)")
     ap.add_argument("--fire-bri", type=int, default=30, help="brillo de WLED al entrar en hoguera")

@@ -3,6 +3,7 @@
 Efectos: 'off' (apagada), 'general' (encendida con el tono de la fase solar), 'tv' (barra de la tele) y
 'musica' (barras y filas con la caratula). Prioridad: tele reproduciendo > vinilo > musica > pausa o margen > apagada.
 `sel` es lo elegido en HA: 'auto', 'encendida' (override a encendida) o 'apagada' (override a apagada).
+De dia (`day`) la tira de la tele solo se enciende con los overrides: es la regla de "Led de tele solo de noche".
 Solo stdlib.
 """
 
@@ -12,13 +13,15 @@ class Autopilot:
         self.grace = grace                  # s con todo parado antes de apagar (evita parpadeos entre pistas)
         self.last_active, self.effective = None, "off"
 
-    def update(self, now, sel, tv, music, vinyl):
-        """tv: 'playing' | 'paused' | 'none'; music, vinyl: bool. Devuelve el efecto deseado."""
+    def update(self, now, sel, tv, music, vinyl, day=False):
+        """tv: 'playing' | 'paused' | 'none'; music, vinyl, day: bool. Devuelve el efecto deseado."""
         active = tv in ("playing", "paused") or music or vinyl
         if sel == "apagada":
             eff = "off"
         elif sel == "encendida":
             eff = "general"
+        elif day:
+            eff = "off"                     # de dia, en Automatico, nunca encendida
         elif tv == "playing":
             eff = "tv"
         elif music or vinyl:

@@ -863,6 +863,12 @@ class AutopilotTest(unittest.TestCase):
         self.assertEqual(p.update(4, "encendida", "none", False, False), "general")   # override a encendida
         self.assertEqual(p.update(5, "apagada", "playing", True, True), "off")        # override a apagada manda sobre todo
 
+    def test_day_keeps_it_off_except_overrides(self):
+        p = ap_mod.Autopilot(grace=120)
+        self.assertEqual(p.update(0, "auto", "playing", True, True, day=True), "off")         # de dia, aunque suene todo
+        self.assertEqual(p.update(1, "encendida", "none", False, False, day=True), "general")  # el override manda
+        self.assertEqual(p.update(2, "auto", "playing", False, False, day=False), "tv")        # de noche, normal
+
     def test_grace_before_turning_off(self):
         p = ap_mod.Autopilot(grace=120)
         p.update(0, "auto", "none", True, False)
