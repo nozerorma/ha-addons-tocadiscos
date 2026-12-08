@@ -844,6 +844,15 @@ class FootballTest(unittest.TestCase):
         self.assertFalse(w.on)
 
 
+class PackagingTest(unittest.TestCase):
+    def test_every_module_is_copied_into_the_image(self):
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        copy = [l for l in open(os.path.join(here, "Dockerfile")) if l.startswith("COPY") and ".py" in l][0].split()
+        mods = {f for f in os.listdir(here) if f.endswith(".py") and not f.startswith("test_")}
+        self.assertEqual(mods - set(copy), set())                  # falta algun .py en el COPY del Dockerfile
+
+
 class AutopilotTest(unittest.TestCase):
     def test_priority_and_overrides(self):
         p = ap_mod.Autopilot(grace=120)
