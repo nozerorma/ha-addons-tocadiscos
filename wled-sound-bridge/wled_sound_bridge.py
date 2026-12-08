@@ -25,6 +25,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 import unicodedata
 import urllib.request
@@ -32,6 +33,7 @@ import urllib.request
 from football import DEFAULT_APPS, FootballWatcher, football_active
 from bedroom import EmberLine, ddp_chunks, music_line, palette_from_frame
 from animals import Timeline, build_timeline, fetch_presets
+from autopilot import Autopilot
 from modes import Bands, Fire, Smoother, render_music, to_frame
 from nowplaying import HAClient
 from videotl import AnimalsAnchor, VideoClock, VideoTimeline, download
@@ -211,10 +213,56 @@ class ModeSelect:
             try:
                 s = unicodedata.normalize("NFKD", self.fetch(self.entity)).encode("ascii", "ignore").decode().lower()
                 self._mode = ("hoguera" if s.startswith("hogu") else "musica" if s.startswith("mus")
-                              else "animals" if s.startswith("anim") else "auto")
+                              else "animals" if s.startswith("anim") else "encendida" if s.startswith("enc")
+                              else "apagada" if s.startswith("apag") else "auto")
             except Exception:
                 self._mode = "auto"
         return self._mode
+
+
+def solar_bri(ha, entity="sensor.brillo_solar_dormitorio"):
+    """Brillo de WLED para la barra de la tele segun el sensor solar: 12*s/40, entre 3 y 12."""
+    try:
+        return max(3, min(12, round(float(ha.state(entity)) * 12 / 40)))
+    except Exception:
+        return 8
+
+
+def apply_effect(host, eff, tone, music_bri, ha):
+    """Deja WLED como pide el efecto del piloto automatico. True si respondio."""
+    if eff == "off":
+        wled_live_off(host)
+        return wled_set(host, {"on": False})
+    if eff == "general":                    # encendida con el preset de la fase solar, sin DDP
+        wled_live_off(host)
+        payload = {"on": True}
+        pid = tone.preset_id() if tone else None
+        if pid:
+            payload["ps"] = pid
+        return wled_set(host, payload)
+    return wled_set(host, {"on": True, "bri": solar_bri(ha) if eff == "tv" else music_bri})
+
+
+class Applier:
+    """Ejecuta `fn` en segundo plano: si WLED no responde (sin corriente) el bucle de fotogramas no se bloquea."""
+
+    def __init__(self, fn):
+        self.fn, self.busy, self.ok = fn, False, None
+
+    def start(self, *args):
+        if self.busy:
+            return False
+        self.busy, self.ok = True, None
+        threading.Thread(target=self._run, args=args, daemon=True).start()
+        return True
+
+    def _run(self, *args):
+        try:
+            self.ok = bool(self.fn(*args))
+        except Exception:
+            self.ok = False
+        finally:
+            self.busy = False
 
 
 def animals_finish(args, modes_sel, tx, now):
@@ -258,6 +306,8 @@ def run(args):
                         on_not_playing=None if args.dry_run else (lambda: wled_live_off(args.host)))
         np.start()
     modes_sel, mode, powered = ModeSelect(args.mode_entity), "auto", True
+    pilot, ha_client, applier = Autopilot(args.off_grace), HAClient(), Applier(apply_effect)
+    eff, applied, pending, next_apply, next_bri = None, None, None, 0.0, 0.0
     fire, music = Fire(speed=args.fire_speed), None
     if args.mode_entity:
         from musicsrc import MusicSource
@@ -305,7 +355,8 @@ def run(args):
         new_mode = modes_sel.current(now)
         if new_mode != mode:                # cambio de modo desde HA
             print(f"modo: {mode} -> {new_mode}", flush=True)
-            mode, powered, t_mode = new_mode, new_mode == "auto", now
+            mode, powered, t_mode = new_mode, new_mode in ("auto", "encendida", "apagada"), now
+            applied = None                  # al cambiar de modo se vuelve a poner la tira como toque
             vtl, timeline = None, None
             if mode == "animals":           # 1) ambilight del video si hay .anv; 2) si no, playlist ANIMALS de WLED
                 try:
@@ -340,12 +391,29 @@ def run(args):
                 np.set_active(is_open)
             if not is_open and tx and mode == "auto":
                 wled_live_off(args.host)
-        if music:                           # carátulas: en Musica, o en Automatico si la tele reproduce musica
-            want = mode == "musica" or (mode == "auto" and is_open and bool(np and np.is_music))
+        if music:                           # fuente de musica y vinilo: activa en Musica y en Automatico (para detectar que suena algo)
+            want = mode in ("musica", "auto")
             if want != music_on:
                 music_on = want
                 music.set_active(want)
-        if mode != "auto" and not powered and tx and now >= next_power:   # enciende la tira al entrar en el modo
+        eff = None                          # piloto automatico: apagada / general / tele / musica
+        if mode in ("auto", "encendida", "apagada"):
+            tv = np.state if (np and is_open) else "none"
+            eff = pilot.update(now, mode, tv, bool(music and music.playing), bool(music and music.vinyl))
+            if applier.ok is not None and not applier.busy:              # resultado de la ultima orden a WLED
+                if applier.ok:
+                    applied = pending
+                    print(f"tira: {pending}", flush=True)
+                else:
+                    next_apply = now + 10.0                              # WLED no responde: reintenta mas tarde
+                applier.ok = None
+            if tx and eff != applied and not applier.busy and now >= next_apply:
+                pending = eff
+                applier.start(args.host, eff, tone, args.music_bri, ha_client)
+            elif tx and eff == "tv" == applied and now >= next_bri:      # el brillo solar cambia con las horas
+                next_bri = now + 60.0
+                wled_set(args.host, {"on": True, "bri": solar_bri(ha_client)})
+        if mode in ("hoguera", "musica", "animals") and not powered and tx and now >= next_power:   # enciende la tira al entrar en el modo
             powered = wled_set(args.host, {"on": True, "bri": args.fire_bri if mode == "hoguera"
                                            else args.animals_bri if mode == "animals" else args.music_bri})
             next_power = now + 5.0          # si WLED no responde (sin corriente), reintenta
@@ -385,6 +453,8 @@ def run(args):
                 if pal:
                     frame = to_frame(render_music(cen, sl, sr, pal, t_anim))
                     b_pal = pal
+            elif eff == "musica":                       # suena musica o vinilo: barras y filas con la caratula
+                frame = to_frame(render_music(cen, sl, sr, music.palette, t_anim))
             elif is_open and (np is None or np.state == "playing") and not silent:
                 pal = music.palette if (np and np.is_music and music and music.playing) else (np.palette if np else default_pal())
                 if fb and football_active(fb.live, bool(np and np.state == "playing"), np.app if np else "", fb_apps, fb.manual):
@@ -454,6 +524,7 @@ def main(argv=None):
     ap.add_argument("--football-apps", default=",".join(DEFAULT_APPS), help="apps que cuentan como futbol con el calendario")
     ap.add_argument("--phase-entity", default="sensor.fase_solar", help="fase solar de HA: elige el tono del dia ('' = cian fijo)")
     ap.add_argument("--tone-cache", default="", help="cache de presets.json de la tira de la tele")
+    ap.add_argument("--off-grace", type=float, default=120.0, help="s con todo parado antes de apagar la tira de la tele")
     ap.add_argument("--fire-speed", type=float, default=0.4, help="velocidad de la hoguera (1 = rapida, 0.4 = lenta)")
     ap.add_argument("--fire-bri", type=int, default=30, help="brillo de WLED al entrar en hoguera")
     ap.add_argument("--music-bri", type=int, default=30, help="brillo de WLED al entrar en musica")

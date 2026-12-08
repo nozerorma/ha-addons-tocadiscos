@@ -5,6 +5,8 @@ import struct
 import unittest
 
 import animals as an
+import autopilot as ap_mod
+import tone as tone_mod
 import bedroom as bd
 import datetime as dtm
 import football as fbm
@@ -840,6 +842,123 @@ class FootballTest(unittest.TestCase):
         w = fbm.FootballWatcher(FakeHA(), ["calendar.x"], "input_boolean.x", log=lambda m: None)
         w.refresh(dtm.datetime(2026, 12, 6, 15, 15, tzinfo=dtm.timezone.utc), mono=0.0)
         self.assertFalse(w.on)
+
+
+class AutopilotTest(unittest.TestCase):
+    def test_priority_and_overrides(self):
+        p = ap_mod.Autopilot(grace=120)
+        self.assertEqual(p.update(0, "auto", "none", False, False), "off")          # arranque sin nada
+        self.assertEqual(p.update(1, "auto", "playing", True, True), "tv")            # tele manda
+        self.assertEqual(p.update(2, "auto", "none", True, True), "musica")           # vinilo o musica
+        self.assertEqual(p.update(3, "auto", "paused", False, False), "general")      # pausa: encendida
+        self.assertEqual(p.update(4, "encendida", "none", False, False), "general")   # override a encendida
+        self.assertEqual(p.update(5, "apagada", "playing", True, True), "off")        # override a apagada manda sobre todo
+
+    def test_grace_before_turning_off(self):
+        p = ap_mod.Autopilot(grace=120)
+        p.update(0, "auto", "none", True, False)
+        self.assertEqual(p.update(60, "auto", "none", False, False), "general")       # dentro del margen
+        self.assertEqual(p.update(121, "auto", "none", False, False), "off")          # pasado el margen
+        self.assertEqual(p.update(130, "auto", "none", True, False), "musica")        # vuelve a sonar
+
+    def test_override_does_not_count_as_activity(self):
+        p = ap_mod.Autopilot(grace=120)
+        p.update(0, "encendida", "playing", True, True)
+        self.assertEqual(p.update(1, "auto", "none", False, False), "off")            # nada sonaba en auto: sin margen
+
+
+class VinylSourceTest(unittest.TestCase):
+    def states(self, switch="on", sw_changed="2026-12-08T10:00:00", title="SKINNY", art="https://is1/img.jpg", art_changed="2026-12-08T10:00:20"):
+        return [
+            {"entity_id": "switch.tocadiscos", "state": switch, "last_changed": sw_changed, "attributes": {}},
+            {"entity_id": "sensor.vinyl_listener_vinyl_title", "state": title, "last_changed": art_changed, "attributes": {}},
+            {"entity_id": "sensor.vinyl_listener_vinyl_artist", "state": "Billie Eilish", "last_changed": art_changed, "attributes": {}},
+            {"entity_id": "sensor.vinyl_listener_vinyl_album_art", "state": art, "last_changed": art_changed, "attributes": {}},
+        ]
+
+    def test_vinyl_playing_gives_cover_and_title(self):
+        v = ms.pick_vinyl(self.states())
+        self.assertEqual((v["title"], v["artist"], v["picture"], v["vinyl"]), ("SKINNY", "Billie Eilish", "https://is1/img.jpg", True))
+
+    def test_switch_off_or_stale_or_idle_data(self):
+        self.assertIsNone(ms.pick_vinyl(self.states(switch="off")))
+        stale = ms.pick_vinyl(self.states(art_changed="2026-12-08T09:00:00"))          # identificado antes de poner el disco
+        self.assertEqual((stale["title"], stale["picture"]), ("", ""))
+        idle = ms.pick_vinyl(self.states(title="Idle", art="Idle"))
+        self.assertEqual((idle["title"], idle["picture"]), ("", ""))
+
+    def test_vinyl_wins_over_players_and_flags(self):
+        from PIL import Image
+        buf = io.BytesIO(); Image.new("RGB", (40, 40), (200, 30, 30)).save(buf, "PNG")
+
+        class FakeHA:
+            def states(self_): return VinylSourceTest.states(self) + [
+                {"entity_id": "media_player.echo_pair", "state": "playing", "last_changed": "x",
+                 "attributes": {"media_title": "Otra", "entity_picture": "/p"}}]
+            def picture(self_, path): return buf.getvalue()
+
+        src = ms.MusicSource(ha=FakeHA(), log=lambda m: None)
+        src.poll()
+        self.assertTrue(src.playing and src.vinyl and src.title == "SKINNY")
+        self.assertTrue(all(c[0] > c[2] for c in src.palette))                      # caratula roja
+
+
+class ApplyTest(unittest.TestCase):
+    def test_tone_preset_id_follows_phase(self):
+        t = tone_mod.PhaseTone(None, "h", log=lambda m: None)
+        t._presets = {"7": {"n": "Dusk"}, "9": {"n": "Night"}, "x": {"n": "Dusk"}}
+        t.phase = "dusk"
+        self.assertEqual(t.preset_id(), 7)
+        t.phase = "day"                                                             # sin preset Day: reserva Night
+        self.assertEqual(t.preset_id(), 9)
+        t._presets = {}
+        self.assertIsNone(t.preset_id())
+
+    def test_apply_effect_payloads(self):
+        sent = []
+        orig_set, orig_off = w.wled_set, w.wled_live_off
+        w.wled_set = lambda host, payload: sent.append(payload) or True
+        w.wled_live_off = lambda host: sent.append("live_off")
+        try:
+            class FakeTone:
+                def preset_id(self): return 9
+            class FakeHA:
+                def state(self, e): return "20"
+            self.assertTrue(w.apply_effect("h", "off", None, 30, None))
+            w.apply_effect("h", "general", FakeTone(), 30, None)
+            w.apply_effect("h", "musica", None, 30, None)
+            w.apply_effect("h", "tv", None, 30, FakeHA())
+        finally:
+            w.wled_set, w.wled_live_off = orig_set, orig_off
+        self.assertEqual(sent, ["live_off", {"on": False}, "live_off", {"on": True, "ps": 9},
+                                {"on": True, "bri": 30}, {"on": True, "bri": 6}])    # 12*20/40 = 6
+
+    def test_solar_bri_limits_and_errors(self):
+        class H:
+            def __init__(s, v): s.v = v
+            def state(s, e):
+                if s.v is None: raise OSError
+                return s.v
+        self.assertEqual(w.solar_bri(H("118")), 12)
+        self.assertEqual(w.solar_bri(H("1")), 3)
+        self.assertEqual(w.solar_bri(H(None)), 8)
+
+    def test_applier_does_not_block_and_reports(self):
+        import threading, time
+        gate = threading.Event()
+        a = w.Applier(lambda *x: gate.wait(2) or True)
+        self.assertTrue(a.start())
+        self.assertTrue(a.busy)
+        self.assertFalse(a.start())                                                  # una orden a la vez
+        gate.set()
+        for _ in range(100):
+            if not a.busy: break
+            time.sleep(0.01)
+        self.assertEqual((a.busy, a.ok), (False, True))
+
+    def test_mode_select_new_overrides(self):
+        for state, mode in (("Encendida", "encendida"), ("Apagada", "apagada")):
+            self.assertEqual(w.ModeSelect("e", fetch=lambda e, s=state: s).current(0.0), mode)
 
 
 if __name__ == "__main__":

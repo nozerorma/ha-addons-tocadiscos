@@ -5,6 +5,31 @@ import time
 from nowplaying import DEFAULT_COLORS, HAClient, ensure_visible, palette_from_image
 
 EXCLUDE = ("chromecast", "samsung", "tv", "adb")      # reproductores que no son de musica
+VINYL_SWITCH = "switch.tocadiscos"                    # on cuando el vinilo suena (lo calcula HA)
+VINYL_SENSORS = {"title": "sensor.vinyl_listener_vinyl_title", "artist": "sensor.vinyl_listener_vinyl_artist",
+                 "art": "sensor.vinyl_listener_vinyl_album_art"}
+_NO_DATA = ("", "unknown", "unavailable", "none", "idle", "n/a")
+
+
+def pick_vinyl(states, switch=VINYL_SWITCH, sensors=VINYL_SENSORS):
+    """Vinilo sonando: titulo, artista y caratula que identifico Vinyl Listener. None si no suena.
+    Los datos anteriores al momento en que el tocadiscos se puso en marcha son de otro disco y se ignoran."""
+    by = {e["entity_id"]: e for e in states}
+    sw = by.get(switch)
+    if not sw or sw["state"] != "on":
+        return None
+
+    def val(key):
+        e = by.get(sensors[key])
+        if not e or str(e["state"]).strip().lower() in _NO_DATA:
+            return ""
+        if (e.get("last_changed") or "") < (sw.get("last_changed") or ""):      # identificado antes de empezar: viejo
+            return ""
+        return str(e["state"])
+
+    art = val("art")
+    return {"entity": switch, "title": val("title"), "artist": val("artist"),
+            "picture": art if art.startswith("http") else "", "vinyl": True}
 
 
 def pick_player(states, exclude=EXCLUDE):
@@ -23,7 +48,7 @@ def pick_player(states, exclude=EXCLUDE):
     cands.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)     # con caratula, con titulo y el que empezo mas tarde
     _, _, _, i, a = cands[0]
     return {"entity": i, "title": a.get("media_title") or "", "artist": a.get("media_artist") or "",
-            "picture": a.get("entity_picture") or ""}
+            "picture": a.get("entity_picture") or "", "vinyl": False}
 
 
 class MusicSource(threading.Thread):
@@ -33,7 +58,7 @@ class MusicSource(threading.Thread):
         super().__init__(daemon=True)
         self.ha, self.interval, self.exclude, self.log = ha or HAClient(), interval, exclude, log
         self.active, self.wake = threading.Event(), threading.Event()
-        self.playing, self.title = False, ""
+        self.playing, self.title, self.vinyl = False, "", False
         self._palette, self.default = None, default or (lambda: list(DEFAULT_COLORS))   # None = tono del dia
         self.cache = {}                                   # (titulo, artista) -> paleta
         self._last_key = None
@@ -49,14 +74,16 @@ class MusicSource(threading.Thread):
 
     def poll(self):
         try:
-            p = pick_player(self.ha.states(), self.exclude)
+            states = self.ha.states()
+            p = pick_vinyl(states) or pick_player(states, self.exclude)       # el vinilo manda sobre otros reproductores
         except Exception as e:
             self.log(f"musica: sin lectura de HA ({type(e).__name__})")
             return
         if not p:
-            self.playing = False
+            self.playing = self.vinyl = False
             return
-        key = (p["title"], p["artist"])
+        self.vinyl = p["vinyl"]
+        key = (p["title"], p["artist"], p["picture"] if p["vinyl"] else "")
         if key not in self.cache and p["picture"]:
             try:
                 self.cache[key] = ensure_visible(palette_from_image(self.ha.picture(p["picture"])))
@@ -65,7 +92,8 @@ class MusicSource(threading.Thread):
         self._palette = list(self.cache[key]) if key in self.cache else None
         if key != self._last_key:
             self._last_key = key
-            self.log(f"musica: '{p['title']}' - {p['artist']} ({p['entity']}), paleta {self.palette}")
+            self.log(f"musica: '{p['title']}' - {p['artist']} ({p['entity']}{', vinilo' if p['vinyl'] else ''}), "
+                     f"paleta {self.palette}")
         self.title, self.playing = key[0], True
 
     def run(self):
@@ -75,4 +103,4 @@ class MusicSource(threading.Thread):
             if self.active.is_set():
                 self.poll()
             else:
-                self.playing = False
+                self.playing = self.vinyl = False

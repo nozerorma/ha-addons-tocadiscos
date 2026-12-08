@@ -20,6 +20,7 @@ argv = ["python3", "-u", "/wled_sound_bridge.py", "render",
         "--animals-cache", "/data/animals_presets.json",
         "--animals-video", o["animals_video"], "--animals-video-url", o["animals_video_url"],
         "--animals-bri", str(o["animals_bri"]), "--video-sat", str(o["video_sat"]), "--video-gain", str(o["video_gain"]),
-        "--video-gamma", str(o["video_gamma"]), "--vinyl-lag", str(o["vinyl_lag"])]
+        "--video-gamma", str(o["video_gamma"]), "--vinyl-lag", str(o["vinyl_lag"]),
+        "--off-grace", str(o["off_grace"])]
 os.execvp(argv[0], argv)
 EOF

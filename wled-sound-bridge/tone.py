@@ -52,6 +52,14 @@ class PhaseTone(threading.Thread):
 
     def palette(self): return list(self._palette)
 
+    def preset_id(self):
+        """Id del preset de WLED de la fase actual (o el de reserva); None si aun no hay presets."""
+        for name in (PHASE_PRESET.get(self.phase, FALLBACK_PRESET), FALLBACK_PRESET):
+            for k, p in (self._presets or {}).items():
+                if isinstance(p, dict) and p.get("n") == name and str(k).isdigit():
+                    return int(k)
+        return None
+
     def refresh(self, now=None):
         now = time.monotonic() if now is None else now
         try:
