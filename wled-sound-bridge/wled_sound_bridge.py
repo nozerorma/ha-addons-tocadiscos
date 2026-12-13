@@ -244,6 +244,21 @@ def apply_effect(host, eff, tone, music_bri, ha):
     return wled_set(host, {"on": True, "bri": solar_bri(ha) if eff == "tv" else music_bri})
 
 
+def enforce_off(host):
+    """Si WLED esta encendida y sin DDP cuando deberia estar apagada (algo la encendio por fuera), la apaga.
+    True si tuvo que apagarla."""
+    try:
+        with urllib.request.urlopen(f"http://{host}/json/state", timeout=3) as r:
+            if not json.load(r).get("on"):
+                return False
+        with urllib.request.urlopen(f"http://{host}/json/info", timeout=3) as r:
+            if json.load(r).get("live"):
+                return False                # recibe DDP de otro modo: no se toca
+    except Exception:
+        return False
+    return wled_set(host, {"on": False})
+
+
 class Applier:
     """Ejecuta `fn` en segundo plano: si WLED no responde (sin corriente) el bucle de fotogramas no se bloquea."""
 
@@ -309,6 +324,7 @@ def run(args):
     modes_sel, mode, powered = ModeSelect(args.mode_entity), "auto", True
     pilot, ha_client, applier = Autopilot(args.off_grace), HAClient(), Applier(apply_effect)
     eff, applied, pending, next_apply, next_bri = None, None, None, 0.0, 0.0
+    enforcer, next_enforce = Applier(enforce_off), 0.0
     fire, music = Fire(speed=args.fire_speed), None
     if args.mode_entity:
         from musicsrc import MusicSource
@@ -415,6 +431,13 @@ def run(args):
             elif tx and eff == "tv" == applied and now >= next_bri:      # el brillo solar cambia con las horas
                 next_bri = now + 60.0
                 wled_set(args.host, {"on": True, "bri": solar_bri(ha_client)})
+            elif tx and eff == "off" == applied and not enforcer.busy and now >= next_enforce:
+                next_enforce = now + 15.0                                # una automatizacion o la app pudo encenderla
+                enforcer.start(args.host)
+            if enforcer.ok is not None and not enforcer.busy:
+                if enforcer.ok:
+                    print("tira: estaba encendida con todo parado, la apago", flush=True)
+                enforcer.ok = None
         if mode in ("hoguera", "musica", "animals", "futbol") and not powered and tx and now >= next_power:   # enciende la tira al entrar en el modo
             powered = wled_set(args.host, {"on": True, "bri": args.fire_bri if mode == "hoguera"
                                            else args.animals_bri if mode == "animals" else args.music_bri})

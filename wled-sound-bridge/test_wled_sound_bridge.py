@@ -976,5 +976,40 @@ class ApplyTest(unittest.TestCase):
             self.assertEqual(w.ModeSelect("e", fetch=lambda e, s=state: s).current(0.0), mode)
 
 
+
+class EnforceOffTest(unittest.TestCase):
+    def serve(self, on, live):
+        import http.server, threading
+        posts = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(s):
+                body = json.dumps({"on": on} if s.path.endswith("state") else {"live": live}).encode()
+                s.send_response(200); s.send_header("Content-Type", "application/json"); s.end_headers(); s.wfile.write(body)
+
+            def do_POST(s):
+                posts.append(json.loads(s.rfile.read(int(s.headers["Content-Length"]))))
+                s.send_response(200); s.end_headers(); s.wfile.write(b"{}")
+
+            def log_message(s, *a): pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return f"127.0.0.1:{srv.server_port}", posts
+
+    def test_turns_off_a_strip_left_on_without_ddp(self):
+        host, posts = self.serve(on=True, live=False)
+        self.assertTrue(w.enforce_off(host))
+        self.assertEqual(posts, [{"on": False}])
+
+    def test_leaves_alone_when_off_or_receiving_ddp_or_unreachable(self):
+        for on, live in ((False, False), (True, True)):
+            host, posts = self.serve(on=on, live=live)
+            self.assertFalse(w.enforce_off(host))
+            self.assertEqual(posts, [])
+        self.assertFalse(w.enforce_off("127.0.0.1:9"))                            # nadie escucha
+
+
 if __name__ == "__main__":
     unittest.main()
