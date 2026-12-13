@@ -5,6 +5,7 @@ import struct
 import unittest
 
 import animals as an
+import bedroom as bd
 import autopilot as ap_mod
 import tone as tone_mod
 import bedroom as bd
@@ -1009,6 +1010,66 @@ class EnforceOffTest(unittest.TestCase):
             self.assertFalse(w.enforce_off(host))
             self.assertEqual(posts, [])
         self.assertFalse(w.enforce_off("127.0.0.1:9"))                            # nadie escucha
+
+
+class BedroomGridTest(unittest.TestCase):
+    def test_snake_mapping_is_a_bijection_and_matches_the_corners(self):
+        idx = {bd.snake_index(r, x) for r in range(10) for x in range(85)}
+        self.assertEqual(idx, set(range(850)))                                   # sin huecos ni repetidos
+        self.assertEqual((bd.snake_index(0, 84), bd.snake_index(0, 0)), (0, 84))      # arriba: empieza a la derecha
+        self.assertEqual((bd.snake_index(1, 0), bd.snake_index(1, 84)), (85, 169))    # la segunda fila vuelve
+        self.assertEqual((bd.snake_index(9, 0), bd.snake_index(9, 84)), (765, 849))
+
+    def test_grid_frame_places_pixels_and_leaves_the_spare_led_dark(self):
+        px = [[(0, 0, 0)] * 85 for _ in range(10)]
+        px[0][84] = (255, 0, 0)
+        px[9][84] = (0, 0, 255)
+        f = bd.grid_frame(px)
+        self.assertEqual(len(f), 851 * 3)
+        self.assertEqual(f[0:3], bytes((255, 0, 0)))                                  # LED 0 = arriba a la derecha
+        self.assertEqual(f[849 * 3:850 * 3], bytes((0, 0, 255)))
+        self.assertEqual(f[850 * 3:851 * 3], b"\0\0\0")
+
+    def lit_rows(self, frame, thr=30):
+        rows = set()
+        for r in range(10):
+            for x in range(85):
+                i = bd.snake_index(r, x)
+                if sum(frame[i * 3:i * 3 + 3]) > thr:
+                    rows.add(r)
+        return rows
+
+    def test_fire_stays_above_the_hidden_rows_and_is_hotter_near_the_horizon(self):
+        f = bd.FireGrid(hidden=3, seed=2)
+        heat = [0.0] * 10
+        for n in range(300):
+            f.step(1 / 30)
+            if n > 100:
+                fr = f.frame()
+                for r in range(10):
+                    heat[r] += sum(sum(fr[bd.snake_index(r, x) * 3:bd.snake_index(r, x) * 3 + 3]) for x in range(85))
+        self.assertTrue(all(heat[r] == 0 for r in (7, 8, 9)))                         # las 3 de abajo, tapadas: apagadas
+        self.assertGreater(heat[6], heat[3])                                          # horizonte > mas arriba
+        self.assertGreater(heat[3], heat[0])
+
+    def test_spectrum_normalises_each_band(self):
+        s = bd.Spectrum()
+        fft = [200] + [5] * 15
+        for _ in range(60):
+            lv = s.update(fft, 0.03)
+        self.assertGreater(lv[0], 0.9)
+        self.assertLess(lv[5], 0.3)                                                    # banda floja con su suelo de referencia
+
+    def test_music_grid_bars_follow_band_levels_across_the_width(self):
+        lv = [1.0] * 4 + [0.0] * 12                                                    # graves fuertes: izquierda alta
+        pal = [(10, 10, 10), (200, 40, 30), (250, 160, 120)]
+        fr = bd.music_grid(lv, pal, 0.0)
+
+        def column_height(x):
+            return sum(1 for r in range(10) if sum(fr[bd.snake_index(r, x) * 3:bd.snake_index(r, x) * 3 + 3]) > 90)
+        self.assertGreaterEqual(column_height(3), 6)                                   # columnas de la izquierda altas
+        self.assertEqual(column_height(80), 0)                                         # derecha sin sonido
+        self.assertEqual(self.lit_rows(fr, 90) & {7, 8, 9}, set())                     # filas tapadas, apagadas
 
 
 if __name__ == "__main__":

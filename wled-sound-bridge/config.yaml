@@ -1,7 +1,7 @@
 # Local Home Assistant add-on: turns the sound-sync packets of the WLED ESP32 mic into a
 # symmetric perimeter bar on the TV strip (DDP). Autopilot: strip off when nothing plays anywhere; TV bar, music/vinyl mode or general tone otherwise.
 name: WLED sound bridge (tele)
-version: "0.9.1"
+version: "0.10.0"
 slug: wled_sound_bridge
 description: Symmetric audio bar for the TV WLED strip (ESP32 mic), coloured from the title being played; fire, music and Animals modes.
 arch:
@@ -47,6 +47,9 @@ options:
   np_foreground: media_player.chromecast_salon_2
   bedroom_host: 192.168.1.143            # bedroom WLED follows Hoguera/Musica/Animals over DDP; empty = off
   bedroom_gate: light.animals=on
+  bedroom_cols: 85                       # the bedroom painting: 10 rows of 85 LEDs in a snake, top row starts on the right
+  bedroom_rows: 10
+  bedroom_hidden: 3                      # bottom rows hidden behind the painting
   np_interval: 15.0
   night_only: true                       # automatic mode only lights the TV strip at night (dusk, night); overrides still work by day
   off_grace: 120.0                       # s with nothing playing anywhere before the TV strip turns off
@@ -87,4 +90,7 @@ schema:
   np_foreground: str?
   bedroom_host: str?
   bedroom_gate: str
+  bedroom_cols: int(10,500)
+  bedroom_rows: int(1,60)
+  bedroom_hidden: int(0,20)
   np_interval: float(5,120)

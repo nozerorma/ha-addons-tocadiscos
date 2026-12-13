@@ -31,7 +31,7 @@ import unicodedata
 import urllib.request
 
 from football import DEFAULT_APPS, FootballWatcher, football_active
-from bedroom import EmberLine, ddp_chunks, music_line, palette_from_frame
+from bedroom import FireGrid, Spectrum, ddp_chunks, music_grid, palette_from_frame
 from animals import Timeline, build_timeline, fetch_presets
 from autopilot import Autopilot
 from modes import Bands, Fire, Smoother, render_music, to_frame
@@ -337,7 +337,9 @@ def run(args):
     if args.mode_entity:
         anchor = AnimalsAnchor(HAClient(), vclock, log=lambda m: print(m, flush=True))
         anchor.start()
-    bed_gate, bed_fire, bed_live = Gate(args.bedroom_gate), EmberLine(speed=args.fire_speed), False
+    bed_gate, bed_live = Gate(args.bedroom_gate), False
+    bed_fire = FireGrid(args.bedroom_cols, args.bedroom_rows, args.bedroom_hidden, speed=args.fire_speed)
+    bed_spec = Spectrum()                   # ecualizador del cuadro: 16 bandas del FFT a lo ancho
     if args.bedroom_host and tx:           # al parar (SIGTERM/Ctrl-C) tambien se deja limpia
         _CLEANUP.append(lambda: bed_live and bedroom_clear(tx, args.bedroom_host))
     sides, fft, t_anim, next_power = (Smoother(0.05, 0.22), Smoother(0.05, 0.22)), (0,) * 16, 0.0, 0.0
@@ -368,6 +370,7 @@ def run(args):
         vol = fast.update(0.0 if silent else smooth, dt)
         left, right = bands.update(fft, vol, dt)
         cen, sl, sr = center.update(value, dt), sides[0].update(left, dt), sides[1].update(right, dt)
+        blevels = bed_spec.update(fft, dt) if args.bedroom_host else None
         b_pal = None                        # paleta con la que tambien pinta el dormitorio (si procede)
         new_mode = modes_sel.current(now)
         if new_mode != mode:                # cambio de modo desde HA
@@ -497,7 +500,7 @@ def run(args):
                 if mode == "hoguera":
                     bframe = bed_fire.frame()
                 elif b_pal:
-                    bframe = music_line(cen, sl, b_pal, t_anim)
+                    bframe = music_grid(blevels, b_pal, t_anim, args.bedroom_cols, args.bedroom_rows, args.bedroom_hidden)
             if bframe:
                 bed_live = True
                 for pkt in ddp_chunks(bframe, seq):
@@ -544,6 +547,9 @@ def main(argv=None):
     ap.add_argument("--vinyl-lag", type=float, default=12.0, help="s que tarda Vinyl Listener en identificar la pista")
     ap.add_argument("--animals-bri", type=int, default=60, help="brillo de WLED al entrar en Animals")
     ap.add_argument("--bedroom-host", default="", help="WLED del dormitorio para seguir Hoguera/Musica/Animals por DDP ('' = no)")
+    ap.add_argument("--bedroom-cols", type=int, default=85, help="LEDs por fila del cuadro del dormitorio (serpiente)")
+    ap.add_argument("--bedroom-rows", type=int, default=10, help="filas del cuadro (la de arriba empieza a la derecha)")
+    ap.add_argument("--bedroom-hidden", type=int, default=3, help="filas de abajo tapadas por la pintura: los efectos arrancan encima")
     ap.add_argument("--bedroom-gate", default="light.animals=on", help="'entidad=estado' de HA: solo sigue si coincide")
     ap.add_argument("--np-foreground", default="", help="media_player del Chromecast cuya app_id indica la app en primer plano")
     ap.add_argument("--football-calendars", default="", help="calendarios de HA con los partidos ('a,b'); '' = sin calendario")

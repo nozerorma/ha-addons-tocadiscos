@@ -87,3 +87,100 @@ def palette_from_frame(frame):
         return [(20, 20, 30), (80, 80, 100), (160, 160, 200)]
     mean = tuple(sum(p[k] for p in px) / len(px) for k in range(3))
     return [_mix(mean, (0, 0, 0), 0.55), mean, _mix(mean, (255, 255, 255), 0.35)]
+
+
+# ---- el cuadro: 10 filas de 85 LEDs en serpiente (la fila 0, arriba, empieza a la derecha; sobra 1 LED al final)
+COLS, ROWS = 85, 10
+
+
+def snake_index(r, x, cols=COLS):
+    """LED fisico de la fila r (0 = arriba) y la columna x (0 = izquierda)."""
+    return r * cols + (cols - 1 - x if r % 2 == 0 else x)
+
+
+def grid_frame(pixels, n=N_LEDS, cols=COLS, rows=ROWS):
+    """pixels[r][x] = (r, g, b) -> bytes de n LEDs en orden de serpiente (el LED sobrante queda negro)."""
+    out = bytearray(n * 3)
+    for r in range(rows):
+        for x in range(cols):
+            i = snake_index(r, x, cols)
+            if i < n:
+                out[i * 3:i * 3 + 3] = bytes(int(_clamp(v, 0, 255)) for v in pixels[r][x])
+    return bytes(out)
+
+
+class FireGrid:
+    """Llamas que suben desde el horizonte del cuadro: las `hidden` filas de abajo quedan tapadas por la pintura."""
+
+    def __init__(self, cols=COLS, rows=ROWS, hidden=3, cooling=0.4, sparking=0.6, speed=0.4, seed=None, smooth=0.4):
+        self.cols, self.rows, self.hidden = cols, rows, hidden
+        self.h = max(1, rows - hidden)                  # filas visibles; la celda 0 es la del horizonte
+        self.cooling, self.sparking, self.speed, self.smooth = cooling, sparking, speed, smooth
+        self.rng = random.Random(seed)
+        self.heat = [[0.0] * self.h for _ in range(cols)]
+        self.shown = [[0.0] * self.h for _ in range(cols)]
+        self._acc = 0.0
+
+    def _sim(self):
+        for col in self.heat:
+            for k in range(self.h):
+                col[k] = max(0.0, col[k] - self.rng.random() * self.cooling)
+            for k in range(self.h - 1, 1, -1):          # el calor sube y se difunde
+                col[k] = (col[k - 1] + col[k - 2] + col[k - 2]) / 3.0
+            if self.rng.random() < self.sparking:        # chispa en la base
+                j = self.rng.randrange(0, min(2, self.h))
+                col[j] = min(1.0, col[j] + 0.5 + self.rng.random() * 0.5)
+
+    def step(self, dt):
+        self._acc += dt * 30.0 * self.speed
+        while self._acc >= 1.0:
+            self._acc -= 1.0
+            self._sim()
+        k = 1.0 - math.exp(-dt / self.smooth) if self.smooth > 0 else 1.0
+        for x in range(self.cols):
+            for j in range(self.h):
+                self.shown[x][j] += (self.heat[x][j] - self.shown[x][j]) * k
+
+    def frame(self):
+        px = [[(0, 0, 0)] * self.cols for _ in range(self.rows)]
+        for j in range(self.h):
+            r = self.rows - 1 - self.hidden - j
+            for x in range(self.cols):
+                a = self.shown[max(x - 1, 0)][j] * 0.25 + self.shown[x][j] * 0.5 + self.shown[min(x + 1, self.cols - 1)][j] * 0.25
+                px[r][x] = heat_color(a)                 # mezcla con los vecinos: llamas continuas y no columnas sueltas
+        return grid_frame(px, cols=self.cols, rows=self.rows)
+
+
+class Spectrum:
+    """Ecualizador: `n` bandas del FFT, cada una normalizada con su propio maximo y suavizada (subida rapida, caida lenta)."""
+
+    def __init__(self, n=16, attack=0.08, decay=0.35, peak_decay=8.0, floor_peak=30.0):
+        self.n, self.attack, self.decay, self.peak_decay, self.floor_peak = n, attack, decay, peak_decay, floor_peak
+        self.peak, self.levels = [floor_peak] * n, [0.0] * n
+
+    def update(self, fft, dt):
+        for i in range(self.n):
+            v = float(fft[i])
+            self.peak[i] = max(v, self.peak[i] * math.exp(-dt / self.peak_decay), self.floor_peak)
+            target = _clamp(v / self.peak[i])
+            tau = self.attack if target > self.levels[i] else self.decay
+            self.levels[i] += (target - self.levels[i]) * (1 - math.exp(-dt / tau))
+        return list(self.levels)
+
+
+def music_grid(levels, palette, t, cols=COLS, rows=ROWS, hidden=3, floor=0.03, softness=0.8):
+    """Barras de ecualizador que suben desde el horizonte del cuadro, interpolando entre bandas a lo ancho.
+    El color pasa del principal al de acento con la altura."""
+    main, accent = palette[1], palette[2]
+    h, n = max(1, rows - hidden), len(levels)
+    px = [[(0, 0, 0)] * cols for _ in range(rows)]
+    for x in range(cols):
+        pos = x / (cols - 1) * (n - 1)
+        i = min(int(pos), n - 2)
+        lv = levels[i] + (levels[i + 1] - levels[i]) * (pos - i)
+        wave = 0.92 + 0.08 * math.sin(2 * math.pi * (2.0 * x / cols - 0.25 * t))
+        for j in range(h):
+            a = max(_clamp((lv * h - j) / softness), floor)
+            c = _mix(main, accent, j / max(h - 1, 1))
+            px[rows - 1 - hidden - j][x] = tuple(v * a * wave for v in c)
+    return grid_frame(px, cols=cols, rows=rows)
